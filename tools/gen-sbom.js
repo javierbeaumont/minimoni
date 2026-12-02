@@ -2,7 +2,7 @@
 /*
  * minimoni: zero-dependency system monitoring
  *
- * Copyright (C) 2026 Javier Beaumont <javierbeaumont@users.noreply.github.com>
+ * Copyright (C) 2026 Javier Beaumont <noreply@javier.beaumont.eus>
  *
  * This file is part of minimoni.
  *

@@ -3,7 +3,7 @@ version = 1
 # minimoni's own files. The code also carries the GNU notice from tools/license-header.txt.
 [[annotations]]
 path = "**"
-SPDX-FileCopyrightText = "2026 Javier Beaumont <javierbeaumont@users.noreply.github.com>"
+SPDX-FileCopyrightText = "2026 Javier Beaumont <noreply@javier.beaumont.eus>"
 SPDX-License-Identifier = "GPL-3.0-or-later"
 
 # Adapted from the Contributor Covenant 3.0.
@@ -52,5 +52,5 @@ SPDX-License-Identifier = "MIT"
 [[annotations]]
 path = "docs/*.webp"
 precedence = "override"
-SPDX-FileCopyrightText = "2026 Javier Beaumont <javierbeaumont@users.noreply.github.com>"
+SPDX-FileCopyrightText = "2026 Javier Beaumont <noreply@javier.beaumont.eus>"
 SPDX-License-Identifier = "CC-BY-SA-4.0"

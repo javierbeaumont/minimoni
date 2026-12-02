@@ -47,8 +47,8 @@ repos:
         files: '\.(c|h|js|css)$'
         args: [--license-filepath=tools/license-header.txt, '--comment-style=/*| *| */']
       - id: insert-license
-        name: insert-license (shell/Make)
-        files: '\.sh$|(^|/)Makefile$'
+        name: insert-license (shell/Make/Docker)
+        files: '\.sh$|(^|/)(Makefile|Dockerfile)$'
         args: [--license-filepath=tools/license-header.txt, --comment-style=#]
       - id: insert-license
         name: insert-license (HTML/SVG)
