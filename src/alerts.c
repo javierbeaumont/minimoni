@@ -27,12 +27,15 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <netdb.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -264,8 +267,8 @@ static int parse_url(const char *url, char *host, size_t hsz, char *port_str, si
     return https;
 }
 
-/* Seconds a whole delivery may take, DNS and connect included; the 5 s socket timeouts bound each
- * call, not the total. A call under way may still run its 5 s past it. */
+/* Seconds a command or a webhook may take, the webhook's DNS lookup included. A webhook's wait
+ * under way, at most 5 s, may run past it. */
 #define DELIVERY_SECONDS 10
 
 /* One context for the BearSSL callbacks: the socket and its deadline. */
@@ -987,6 +990,12 @@ static int post_webhook(const config_t *cfg, const alert_cfg_t *alert, const cha
 
 /* --- Command execution --- */
 
+/* Under _POSIX_C_SOURCE no header declares it. */
+extern char **environ;
+
+/* How long run_command sleeps between checks on whether the command has exited. */
+static const struct timespec COMMAND_POLL = {0, 10000000};
+
 static int run_command(const alert_cfg_t *alert, const char *status, double value)
 {
     char threshold_text[NUMBER_SIZE], value_text[NUMBER_SIZE];
@@ -1002,12 +1011,16 @@ static int run_command(const alert_cfg_t *alert, const char *status, double valu
     setenv("MINIMONI_ALERT_OPERATOR", alert->op, 1);
 
     /* alert->command is a static value from the operator's config; the alert's data reaches it
-     * only through the MINIMONI_ALERT_* env vars above. */
-    /* NOLINTNEXTLINE(bugprone-command-processor) no untrusted input reaches the command */
-    int ret = system(alert->command);
+     * only through the MINIMONI_ALERT_* env vars above. A process group of its own lets the time
+     * limit kill what the command started too. */
+    char *const       argv[] = {"sh", "-c", (char *)alert->command, NULL};
+    posix_spawnattr_t attr;
+    pid_t             pid = 0;
 
-    if (ret != 0)
-        fprintf(stderr, "alerts: command '%s' exited %d\n", alert->command, ret);
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+    int err = posix_spawn(&pid, "/bin/sh", NULL, &attr, argv, environ);
+    posix_spawnattr_destroy(&attr);
 
     unsetenv("MINIMONI_ALERT_NAME");
     unsetenv("MINIMONI_ALERT_STATUS");
@@ -1015,6 +1028,39 @@ static int run_command(const alert_cfg_t *alert, const char *status, double valu
     unsetenv("MINIMONI_ALERT_VALUE");
     unsetenv("MINIMONI_ALERT_THRESHOLD");
     unsetenv("MINIMONI_ALERT_OPERATOR");
+
+    if (err != 0) {
+        fprintf(stderr, "alerts: command '%s' not run: %s\n", alert->command, strerror(err));
+        return 0;
+    }
+
+    time_t deadline = mono_seconds() + DELIVERY_SECONDS;
+    pid_t  done;
+    int    wait_status = 0;
+
+    while ((done = waitpid(pid, &wait_status, WNOHANG)) == 0 && mono_seconds() < deadline)
+        nanosleep(&COMMAND_POLL, NULL);
+
+    if (done == 0) {
+        kill(-pid, SIGKILL);
+
+        /* kill(pid, 0) fails only on a process of another user (doas), which the kill missed:
+         * waiting for it would undo the limit. */
+        int killed = kill(pid, 0) == 0;
+
+        if (killed)
+            waitpid(pid, NULL, 0);
+
+        fprintf(stderr, "alerts: command '%s' timed out after %d s%s\n", alert->command,
+                DELIVERY_SECONDS, killed ? "" : " and could not be killed");
+
+        return 0;
+    }
+
+    int ret = done == pid ? wait_status : -1;
+
+    if (ret != 0)
+        fprintf(stderr, "alerts: command '%s' exited %d\n", alert->command, ret);
 
     return ret == 0;
 }

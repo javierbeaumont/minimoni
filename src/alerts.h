@@ -31,7 +31,9 @@
  * state, and so does one whose value is negative or at least 1e12, logged once until its value is
  * back in range. Sending:
  *   - POSTs the webhook (if configured), the status in its body
- *   - executes the command via system() with MINIMONI_ALERT_* env vars set
+ *   - runs the command through /bin/sh with MINIMONI_ALERT_* env vars set, waiting up to 10 s
+ *     for it to exit; one still running then counts as failed and is killed with its process
+ *     group, except what runs as another user
  *   - when the webhook or the command succeeded, records the change in alert_log; otherwise the
  *     next call sends it again
  * `temp_critical` is the critical trip point in °C that temp_ref resolves: `temp_percent` is

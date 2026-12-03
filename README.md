@@ -688,9 +688,11 @@ and moved away from the threshold when rounding would make the two read as equal
 `< 10` reads `9.99 < 10`. Only values from 0 to below 1e12 are checked; any other, such as a
 temperature below 0 degrees, is skipped, and the log says so once until the value is back in range.
 
-A webhook needs outbound HTTP access from the server. A delivery that takes over 10 s, DNS and
-connect included, is given up. A name or a `title` full of characters to escape can make a body too
-long to send. The log reports both.
+A webhook needs outbound HTTP access from the server. Connecting to one of the host's addresses, and
+each wait for the reply, is given up after 5 s; after 10 s, DNS included, no new wait starts, so a
+delivery can take up to 15 s, unless the DNS lookup alone takes longer: only the resolver's own
+limits end it. A name or a `title` full of characters to escape can make a body too long to send.
+The log reports both.
 
 [am]: https://prometheus.io/docs/alerting/latest/configuration/#webhook_config
 [gw]: https://grafana.com/docs/grafana/latest/alerting/configure-notifications/manage-contact-points/integrations/webhook-notifier/
@@ -698,8 +700,10 @@ long to send. The log reports both.
 [sw]: https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks/#posting_with_webhooks
 
 When `command` is set, minimoni runs it through `/bin/sh -c` with its own user and privileges, on
-`firing` and on `resolved` alike, and waits for it to exit: a slow command delays the next collect
-cycle. The command gets the alert only in these environment variables:
+`firing` and on `resolved` alike, and waits up to 10 s for it to exit, which delays the next collect
+cycle. A command still running then is killed with its process group and counts as failed; what runs
+as another user, through `sudo` or `doas`, can outlive the kill. The command gets the alert only in
+these environment variables:
 
 | Variable                   | Value                                        |
 |----------------------------|----------------------------------------------|

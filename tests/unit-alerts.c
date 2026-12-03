@@ -28,6 +28,8 @@
 
 #define _POSIX_C_SOURCE 200809L
 
+#include <errno.h>
+#include <spawn.h>
 #include <stdlib.h>
 
 #include "runner.h"
@@ -228,24 +230,31 @@ int db_alert_resolve_others(db_t *db, const char *const names[], int count, time
     return 0;
 }
 
-/* --- The command seam: run_command's system() runs nothing --- */
+/* --- The spawn seam: run_command starts no process --- */
 
 /* The value and the threshold the command would have seen. */
 static char g_command_numbers[128];
 
-static int fake_system(const char *command)
+/* Fails as a missing /bin/sh would, once it has kept the numbers the command would see. */
+static int fake_posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *actions,
+                            const posix_spawnattr_t *attr, char *const argv[], char *const envp[])
 {
     const char *threshold = getenv("MINIMONI_ALERT_THRESHOLD");
     const char *value = getenv("MINIMONI_ALERT_VALUE");
 
-    (void)command;
+    (void)pid;
+    (void)path;
+    (void)actions;
+    (void)attr;
+    (void)argv;
+    (void)envp;
     snprintf(g_command_numbers, sizeof(g_command_numbers), "%s %s", value ? value : "",
              threshold ? threshold : "");
 
-    return 0;
+    return ENOENT;
 }
 
-#define system fake_system
+#define posix_spawn fake_posix_spawn
 
 #include "../src/alerts.c"
 
@@ -809,6 +818,36 @@ static int test_command_gets_the_numbers_of_the_message(void)
     run_command(&alert, "firing", 12345678.123);
 
     return strcmp(g_command_numbers, "12345678.12 12345678") == 0 ? 0 : 1;
+}
+
+static int test_command_that_cannot_start_fails(void)
+{
+    alert_cfg_t alert = {
+        .name = "a", .metric = "load_1m", .op = ">", .threshold = 1, .command = "true"};
+    char log[256], path[64];
+
+    snprintf(path, sizeof(path), "/tmp/minimoni-alerts-spawn-%d.log", (int)getpid());
+    fflush(stderr);
+    if (!freopen(path, "w", stderr))
+        return 1;
+
+    int sent = run_command(&alert, "firing", 2);
+
+    fflush(stderr);
+    if (!freopen("/dev/null", "w", stderr))
+        return 1;
+
+    FILE  *file = fopen(path, "r");
+    size_t len = file ? fread(log, 1, sizeof(log) - 1, file) : 0;
+
+    if (file)
+        fclose(file);
+    log[len] = '\0';
+    unlink(path);
+
+    return !sent && strcmp(log, "alerts: command 'true' not run: No such file or directory\n") == 0
+               ? 0
+               : 1;
 }
 
 /* --- The json format's body --- */
@@ -1683,6 +1722,7 @@ static const test_t ALL_TESTS[] = {
     T(value_has_at_most_two_decimals_more_than_the_threshold),
     T(value_reads_as_the_threshold_only_when_equal),
     T(command_gets_the_numbers_of_the_message),
+    T(command_that_cannot_start_fails),
     T(json_body_has_the_numbers_of_the_message),
     T(json_body_escapes_the_name_and_the_host),
     T(json_body_that_does_not_fit_is_refused),
