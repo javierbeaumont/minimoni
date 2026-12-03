@@ -28,6 +28,8 @@
 
 #define _POSIX_C_SOURCE 200809L
 
+#include <stdlib.h>
+
 #include "runner.h"
 
 #include "alerts.h"
@@ -225,6 +227,25 @@ int db_alert_resolve_others(db_t *db, const char *const names[], int count, time
     (void)now;
     return 0;
 }
+
+/* --- The command seam: run_command's system() runs nothing --- */
+
+/* The value and the threshold the command would have seen. */
+static char g_command_numbers[128];
+
+static int fake_system(const char *command)
+{
+    const char *threshold = getenv("MINIMONI_ALERT_THRESHOLD");
+    const char *value = getenv("MINIMONI_ALERT_VALUE");
+
+    (void)command;
+    snprintf(g_command_numbers, sizeof(g_command_numbers), "%s %s", value ? value : "",
+             threshold ? threshold : "");
+
+    return 0;
+}
+
+#define system fake_system
 
 #include "../src/alerts.c"
 
@@ -740,6 +761,97 @@ static int test_quiet_alert_sends_nothing_while_it_does_not_hold(void)
     return alert_step(0, 0, 0) == ALERT_KEEP && alert_step(0, 0, 1) == ALERT_KEEP ? 0 : 1;
 }
 
+/* --- Numbers --- */
+
+static int value_is(double value, double threshold, int decimals, const char *want)
+{
+    alert_cfg_t alert = {.threshold = threshold, .threshold_decimals = decimals};
+    char        text[NUMBER_SIZE];
+
+    write_value(text, &alert, value);
+
+    return strcmp(text, want) == 0;
+}
+
+static int test_threshold_keeps_the_decimals_written(void)
+{
+    alert_cfg_t alert = {.threshold = 90.5, .threshold_decimals = 2};
+    char        text[NUMBER_SIZE];
+
+    write_threshold(text, &alert);
+
+    return strcmp(text, "90.50") == 0 ? 0 : 1;
+}
+
+static int test_value_has_at_most_two_decimals_more_than_the_threshold(void)
+{
+    return value_is(87.33333333333334, 80, 0, "87.33") && value_is(7.5678, 7.5, 1, "7.568") &&
+                   value_is(7.7, 10, 0, "7.7") && value_is(12345678.9, 12345678, 0, "12345678.9") &&
+                   value_is(999999999999.99988, 999999999.999, 3, "999999999999.99988")
+               ? 0
+               : 1;
+}
+
+/* Rounded, these would read 10 < 10, 9 > 9 and "10, no longer <= 10". */
+static int test_value_reads_as_the_threshold_only_when_equal(void)
+{
+    return value_is(9.99993, 10, 0, "9.99") && value_is(9.00001, 9, 0, "9.01") &&
+                   value_is(10.00001, 10, 0, "10.01") && value_is(10, 10, 0, "10")
+               ? 0
+               : 1;
+}
+
+static int test_command_gets_the_numbers_of_the_message(void)
+{
+    alert_cfg_t alert = {
+        .name = "a", .metric = "net_rx_bps", .op = ">", .threshold = 12345678, .command = "true"};
+
+    run_command(&alert, "firing", 12345678.123);
+
+    return strcmp(g_command_numbers, "12345678.12 12345678") == 0 ? 0 : 1;
+}
+
+/* --- The json format's body --- */
+
+static int test_json_body_has_the_numbers_of_the_message(void)
+{
+    alert_cfg_t alert = {.name = "a", .metric = "net_rx_bps", .op = ">", .threshold = 12345678};
+    char        body[BODY_SIZE];
+    const char *want = "{\"alert\":\"a\",\"status\":\"firing\",\"metric\":\"net_rx_bps\","
+                       "\"value\":12345678.33,\"threshold\":12345678,\"operator\":\">\","
+                       "\"timestamp\":\"2000-01-01T00:00:00Z\",\"hostname\":\"my-server\"}";
+
+    return json_body(&alert, "firing", 12345678.33333, "my-server", "2000-01-01T00:00:00Z", body,
+                     sizeof(body)) == (int)strlen(want) &&
+                   strcmp(body, want) == 0
+               ? 0
+               : 1;
+}
+
+static int test_json_body_escapes_the_name_and_the_host(void)
+{
+    alert_cfg_t alert = {.name = "a \"b\"", .metric = "load_1m", .op = ">", .threshold = 1};
+    char        body[BODY_SIZE];
+
+    return json_body(&alert, "firing", 5, "web \"01\"", "2000-01-01T00:00:00Z", body,
+                     sizeof(body)) > 0 &&
+                   strstr(body, "\"alert\":\"a \\\"b\\\"\"") &&
+                   strstr(body, "\"hostname\":\"web \\\"01\\\"\"")
+               ? 0
+               : 1;
+}
+
+static int test_json_body_that_does_not_fit_is_refused(void)
+{
+    alert_cfg_t alert = {.name = "a", .metric = "load_1m", .op = ">", .threshold = 1};
+    char        body[32];
+
+    return json_body(&alert, "firing", 5, "my-server", "2000-01-01T00:00:00Z", body,
+                     sizeof(body)) == -1
+               ? 0
+               : 1;
+}
+
 /* --- The text format's line --- */
 
 static int line_is(const alert_cfg_t *alert, const char *status, double value, const char *want)
@@ -748,6 +860,16 @@ static int line_is(const alert_cfg_t *alert, const char *status, double value, c
 
     return alert_line(alert, status, value, "my-server", line, sizeof(line)) == (int)strlen(want) &&
            strcmp(line, want) == 0;
+}
+
+static int test_text_line_keeps_every_digit_of_the_threshold(void)
+{
+    alert_cfg_t alert = {.metric = "net_rx_bps", .op = ">", .threshold = 12345678};
+
+    return line_is(&alert, "firing", 12345678.9,
+                   "[firing] net_rx_bps 12345678.9 > 12345678 on my-server")
+               ? 0
+               : 1;
 }
 
 static int test_text_line_does_not_repeat_the_condition(void)
@@ -1072,16 +1194,17 @@ static int test_alertmanager_summary_is_escaped(void)
 
 static int test_alertmanager_body_of_the_longest_alert_fits(void)
 {
-    alert_cfg_t alert = {.named = 1, .op = ">=", .threshold = 1.23457e+22};
-    char        body[BODY_SIZE], host[sizeof(((config_t *)0)->title)];
+    alert_cfg_t alert = {
+        .named = 1, .op = ">=", .threshold = 999999999.999, .threshold_decimals = 3};
+    char body[BODY_SIZE], host[sizeof(((config_t *)0)->title)];
 
     memset(alert.name, 'n', sizeof(alert.name) - 1);
     memset(alert.metric, 'm', sizeof(alert.metric) - 1);
     memset(host, 'h', sizeof(host) - 1);
     host[sizeof(host) - 1] = '\0';
 
-    return alertmanager_body(&alert, "resolved", -1.23457e+100, host, "2000-01-01T00:00:00Z", NOW,
-                             body, sizeof(body)) > 0
+    return alertmanager_body(&alert, "resolved", 999999999999.99988, host, "2000-01-01T00:00:00Z",
+                             NOW, body, sizeof(body)) > 0
                ? 0
                : 1;
 }
@@ -1180,18 +1303,18 @@ static int test_grafana_body_of_a_firing(void)
         "{\"receiver\":\"minimoni\",\"status\":\"firing\","
         "\"alerts\":[{\"status\":\"firing\","
         "\"labels\":{\"alertname\":\"hot\",\"instance\":\"my-server\"},"
-        "\"annotations\":{\"summary\":\"hot: temp_degrees 81.2346 > 80 on my-server\"},"
+        "\"annotations\":{\"summary\":\"hot: temp_degrees 81.23 > 80 on my-server\"},"
         "\"startsAt\":\"2000-01-01T01:00:00Z\",\"endsAt\":\"0001-01-01T00:00:00Z\","
         "\"generatorURL\":\"\",\"fingerprint\":\"6e15b56a0a36cfd6\","
         "\"silenceURL\":\"\",\"dashboardURL\":\"\",\"panelURL\":\"\","
-        "\"values\":{\"temp_degrees\":81.2346},\"valueString\":\"\"}],"
+        "\"values\":{\"temp_degrees\":81.23},\"valueString\":\"\"}],"
         "\"groupLabels\":{\"alertname\":\"hot\",\"instance\":\"my-server\"},"
         "\"commonLabels\":{\"alertname\":\"hot\",\"instance\":\"my-server\"},"
-        "\"commonAnnotations\":{\"summary\":\"hot: temp_degrees 81.2346 > 80 on my-server\"},"
+        "\"commonAnnotations\":{\"summary\":\"hot: temp_degrees 81.23 > 80 on my-server\"},"
         "\"externalURL\":\"\",\"version\":\"1\","
         "\"groupKey\":\"{}:{alertname=\\\"hot\\\", instance=\\\"my-server\\\"}\","
         "\"truncatedAlerts\":0,\"orgId\":1,\"title\":\"hot on my-server\","
-        "\"state\":\"alerting\",\"message\":\"temp_degrees 81.2346 > 80\"}";
+        "\"state\":\"alerting\",\"message\":\"temp_degrees 81.23 > 80\"}";
 
     return grafana_body(&alert, "firing", 81.2345678, "my-server", "", NOW, body, sizeof(body)) ==
                        (int)strlen(want) &&
@@ -1247,16 +1370,17 @@ static int test_grafana_title_is_one_line_from_its_first_byte_to_its_last(void)
 
 static int test_grafana_body_of_the_longest_alert_fits(void)
 {
-    alert_cfg_t alert = {.named = 1, .op = ">=", .threshold = 1.23457e+22};
-    char        body[BODY_SIZE], host[sizeof(((config_t *)0)->title)];
+    alert_cfg_t alert = {
+        .named = 1, .op = ">=", .threshold = 999999999.999, .threshold_decimals = 3};
+    char body[BODY_SIZE], host[sizeof(((config_t *)0)->title)];
 
     memset(alert.name, 'n', sizeof(alert.name) - 1);
     memset(alert.metric, 'm', sizeof(alert.metric) - 1);
     memset(host, 'h', sizeof(host) - 1);
     host[sizeof(host) - 1] = '\0';
 
-    return grafana_body(&alert, "resolved", -1.23457e+100, host, "2000-01-01T00:00:00Z", NOW, body,
-                        sizeof(body)) > 0
+    return grafana_body(&alert, "resolved", 999999999999.99988, host, "2000-01-01T00:00:00Z", NOW,
+                        body, sizeof(body)) > 0
                ? 0
                : 1;
 }
@@ -1424,6 +1548,7 @@ static const char *check_log(const char *metric, double load, int uptime_valid)
     snprintf(cfg.alerts[0].metric, sizeof(cfg.alerts[0].metric), "%s", metric);
     snprintf(cfg.alerts[0].op, sizeof(cfg.alerts[0].op), ">");
     cfg.alerts[0].threshold = 1;
+    cfg.alerts[0].threshold_decimals = 2;
 
     char path[64];
     snprintf(path, sizeof(path), "/tmp/minimoni-alerts-check-%d.log", (int)getpid());
@@ -1453,6 +1578,41 @@ static int test_check_logs_the_resolve_of_a_firing_alert(void)
     g_firing = 1;
     int ok = strstr(check_log("load_1m", 0.5, 1), "alerts: resolved 'a'") != NULL;
     g_firing = 0;
+
+    return ok ? 0 : 1;
+}
+
+static int test_check_logs_a_firing_value_distinct_from_its_threshold(void)
+{
+    g_cooling = 0;
+    int ok = strstr(check_log("load_1m", 1.00001, 1), "alerts: firing 'a' (1.0001 > 1.00)") != NULL;
+    g_cooling = 1;
+
+    return ok ? 0 : 1;
+}
+
+static int test_check_logs_a_resolved_value_distinct_from_its_threshold(void)
+{
+    g_firing = 1;
+    int ok = strstr(check_log("load_1m", 0.99999, 1),
+                    "alerts: resolved 'a' (0.9999, no longer > 1.00)") != NULL;
+    g_firing = 0;
+
+    return ok ? 0 : 1;
+}
+
+/* The skip is logged once, and again only after a value in range. */
+static int test_check_skips_a_value_out_of_range(void)
+{
+    const char *skipped = "alerts: 'a': the value is out of range; skipped until it is back\n";
+
+    g_cooling = 0;
+    int ok = strcmp(check_log("load_1m", 1e12, 1), skipped) == 0 &&
+             strcmp(check_log("load_1m", -0.001, 1), "") == 0 &&
+             strcmp(check_log("load_1m", 0.5, 1), "") == 0 &&
+             strcmp(check_log("load_1m", -0.001, 1), skipped) == 0;
+    check_log("load_1m", 0.5, 1);
+    g_cooling = 1;
 
     return ok ? 0 : 1;
 }
@@ -1519,6 +1679,14 @@ static const test_t ALL_TESTS[] = {
     T(firing_alert_sends_nothing_while_it_holds),
     T(firing_alert_resolves_when_it_stops_holding),
     T(quiet_alert_sends_nothing_while_it_does_not_hold),
+    T(threshold_keeps_the_decimals_written),
+    T(value_has_at_most_two_decimals_more_than_the_threshold),
+    T(value_reads_as_the_threshold_only_when_equal),
+    T(command_gets_the_numbers_of_the_message),
+    T(json_body_has_the_numbers_of_the_message),
+    T(json_body_escapes_the_name_and_the_host),
+    T(json_body_that_does_not_fit_is_refused),
+    T(text_line_keeps_every_digit_of_the_threshold),
     T(text_line_does_not_repeat_the_condition),
     T(text_line_puts_a_configured_name_first),
     T(text_line_of_a_resolve),
@@ -1569,6 +1737,9 @@ static const test_t ALL_TESTS[] = {
     T(slack_body_that_does_not_fit_json_escaped_is_refused),
     T(slack_body_that_does_not_fit_is_refused),
     T(check_logs_the_resolve_of_a_firing_alert),
+    T(check_logs_a_firing_value_distinct_from_its_threshold),
+    T(check_logs_a_resolved_value_distinct_from_its_threshold),
+    T(check_skips_a_value_out_of_range),
     T(check_after_a_failed_lookup_sends_nothing),
     T(firing_alert_whose_metric_has_no_value_keeps_its_state),
 };

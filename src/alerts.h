@@ -28,7 +28,8 @@
 /* Evaluate all configured alerts against the current metrics snapshot. An alert whose condition
  * starts to hold, and whose last firing was at least its cooldown ago, sends "firing"; a firing
  * alert whose condition stops holding sends "resolved"; one whose metric has no value keeps its
- * state. Sending:
+ * state, and so does one whose value is negative or at least 1e12, logged once until its value is
+ * back in range. Sending:
  *   - POSTs the webhook (if configured), the status in its body
  *   - executes the command via system() with MINIMONI_ALERT_* env vars set
  *   - when the webhook or the command succeeded, records the change in alert_log; otherwise the

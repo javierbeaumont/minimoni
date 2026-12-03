@@ -75,15 +75,15 @@ static int valid_op(const char *s)
            strcmp(s, "<=") == 0;
 }
 
-/* A condition's three parts, as written, and the metric's place and the number's length, to
- * report a part too long. */
+/* A condition's three parts as written, the number's decimals, and the metric's place to report it
+ * when too long. */
 typedef struct {
     char        metric[sizeof(((alert_cfg_t *)0)->metric)];
     char        op[sizeof(((alert_cfg_t *)0)->op)];
-    char        num[24];
+    char        num[WHEN_DIGITS + 2];
+    int         decimals;
     const char *metric_at;
     size_t      metric_len;
-    size_t      num_len;
 } when_t;
 
 /* What split_when found wrong, if anything. */
@@ -143,19 +143,26 @@ static int split_when(const char *text, when_t *parts)
         return WHEN_NEGATIVE;
 
     const char *number = cursor;
-    parts->num_len = strspn(number, "0123456789");
-    if (parts->num_len > 0 && number[parts->num_len] == '.' && number[parts->num_len + 1] >= '0' &&
-        number[parts->num_len + 1] <= '9')
-        parts->num_len += 1 + strspn(number + parts->num_len + 1, "0123456789");
+    size_t      integer_len = strspn(number, "0123456789");
+    size_t      decimals = 0;
 
-    cursor = number + parts->num_len;
+    if (integer_len > 0 && number[integer_len] == '.' && number[integer_len + 1] >= '0' &&
+        number[integer_len + 1] <= '9')
+        decimals = strspn(number + integer_len + 1, "0123456789");
+
+    size_t num_len = decimals ? integer_len + 1 + decimals : integer_len;
+
+    cursor = number + num_len;
     cursor += strspn(cursor, " \t");
 
-    if (parts->num_len == 0 || *cursor != '\0')
+    if (num_len == 0 || *cursor != '\0')
         return WHEN_MALFORMED;
 
-    if (take(parts->num, sizeof(parts->num), number, parts->num_len) != 0)
+    if (integer_len + decimals > WHEN_DIGITS || decimals > WHEN_DECIMALS ||
+        take(parts->num, sizeof(parts->num), number, num_len) != 0)
         return WHEN_NUMBER_TOO_LONG;
+
+    parts->decimals = (int)decimals;
 
     return WHEN_OK;
 }
@@ -347,24 +354,25 @@ static int load_alert(alert_cfg_t *alert, const alert_cfg_t *defaults, toml_datu
 
     if (split == WHEN_NUMBER_TOO_LONG) {
         fprintf(stderr,
-                "config: %s: when \"%s\": the number is %zu characters; the maximum is %zu; "
-                "aborting\n",
-                label, when.u.s, parts.num_len, sizeof(parts.num) - 1);
+                "config: %s: when \"%s\": the number may have at most %d digits, up to %d of "
+                "them decimals; aborting\n",
+                label, when.u.s, WHEN_DIGITS, WHEN_DECIMALS);
         return -1;
     }
 
-    /* A measured value almost never equals a threshold exactly. Every metric but the temperatures
-     * is 0 or more, where "is zero" is <= 0. */
+    /* A measured value almost never equals a threshold exactly, and alerts_evaluate skips one below
+     * 0: "is zero" is <= 0, and < 0 never holds. */
     if (strcmp(parts.op, "==") == 0) {
-        if (strncmp(parts.metric, "temp_", 5) == 0)
-            fprintf(stderr, "config: %s: '==' is not supported; use '>=' or '<='; aborting\n",
-                    label);
-        else
-            fprintf(stderr,
-                    "config: %s: '==' is not supported; use '<= 0' to check for zero, or '>=' or "
-                    "'<='; aborting\n",
-                    label);
+        fprintf(stderr,
+                "config: %s: '==' is not supported; use '<= 0' to check for zero, or '>=' or "
+                "'<='; aborting\n",
+                label);
+        return -1;
+    }
 
+    if (strcmp(parts.op, "<") == 0 && strtod(parts.num, NULL) == 0) {
+        fprintf(stderr, "config: %s: when \"%s\": values below 0 are not checked; aborting\n",
+                label, when.u.s);
         return -1;
     }
 
@@ -382,6 +390,7 @@ static int load_alert(alert_cfg_t *alert, const alert_cfg_t *defaults, toml_datu
     memcpy(alert->metric, parts.metric, sizeof(parts.metric));
     memcpy(alert->op, parts.op, sizeof(parts.op));
     alert->threshold = strtod(parts.num, NULL);
+    alert->threshold_decimals = parts.decimals;
 
     snprintf(alert->name, sizeof(alert->name), "%s %s %s", parts.metric, parts.op, parts.num);
 

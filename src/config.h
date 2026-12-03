@@ -45,12 +45,18 @@ typedef enum {
     ALERT_FORMAT_TEXT
 } alert_format_t;
 
+/* The most digits a `when` number may have, and the most decimals among them: enough for any
+ * metric. With more, a value moved one step away from the threshold could read as equal to it. */
+#define WHEN_DIGITS 12
+#define WHEN_DECIMALS 3
+
 typedef struct {
     char           name[64];
     int            named; /* 1 when the config gave the name, 0 when it is the condition */
     char           metric[32];
     char           op[4];
     double         threshold;
+    int            threshold_decimals; /* as written in `when` */
     char           command[256];
     char           webhook[512];
     long           cooldown_seconds;

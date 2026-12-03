@@ -368,7 +368,7 @@ check_has "its text is the text format's line" "$got" '{"text":"[firing] cool: u
 check_has "then the condition and the host, escaped" "$got" ' &gt; 0 on web \"01\""}'
 
 # One alert across runs on the same database, its condition changed between them:
-# `uptime_seconds > 0` always holds, `< 0` never.
+# `uptime_seconds > 0` always holds, `<= 0` never.
 alert_run() { # WHEN COOLDOWN|- WEBHOOK|- COMMAND|- [FORMAT] -> sets $out (stderr of one collect)
     {
         printf '[collect]\ndb = "%s"\n' "$work/metrics.db"
@@ -385,12 +385,12 @@ alert_run() { # WHEN COOLDOWN|- WEBHOOK|- COMMAND|- [FORMAT] -> sets $out (stder
 rm -f "$work/metrics.db"
 : >"$received"
 alert_run "uptime_seconds > 0" - "http://127.0.0.1:$TCP_PORT/hook" -
-alert_run "uptime_seconds < 0" - "http://127.0.0.1:$TCP_PORT/hook" -
+alert_run "uptime_seconds <= 0" - "http://127.0.0.1:$TCP_PORT/hook" -
 check_has "a firing alert resolves once its condition stops holding" "$out" "resolved 'cool'"
 sleep 3 # the handler holds the connection for up to 2s before replying
 check_has "the payload says the alert is resolved" "$(tr -d '\000' <"$received")" \
     '"status":"resolved"'
-alert_run "uptime_seconds < 0" - "http://127.0.0.1:$TCP_PORT/hook" -
+alert_run "uptime_seconds <= 0" - "http://127.0.0.1:$TCP_PORT/hook" -
 check_lacks "and the next run sends nothing more" "$out" "resolved 'cool'"
 
 # An alertmanager resolve starts when its firing did, seconds earlier.
@@ -400,7 +400,7 @@ alert_run "uptime_seconds > 0" - "http://127.0.0.1:$TCP_PORT/hook" - alertmanage
 sleep 3 # the handler holds the connection for up to 2s before replying
 started=$(tr -d '\000' <"$received" | grep -o '"startsAt":"[^"]*"')
 : >"$received"
-alert_run "uptime_seconds < 0" - "http://127.0.0.1:$TCP_PORT/hook" - alertmanager
+alert_run "uptime_seconds <= 0" - "http://127.0.0.1:$TCP_PORT/hook" - alertmanager
 sleep 3
 resolved=$(tr -d '\000' <"$received")
 check_has "an alertmanager firing has a start" "$started" '"startsAt":"20'
@@ -410,15 +410,15 @@ check_lacks "and has an end" "$resolved" '"endsAt":"0001-01-01T00:00:00Z"'
 rm -f "$work/metrics.db"
 alert_run "uptime_seconds > 0" 1h - /bin/true
 check_has "an alert with a cooldown fires" "$out" "firing 'cool'"
-alert_run "uptime_seconds < 0" 1h - /bin/true
+alert_run "uptime_seconds <= 0" 1h - /bin/true
 check_has "and resolves" "$out" "resolved 'cool'"
 alert_run "uptime_seconds > 0" 1h - /bin/true
 check_lacks "an alert that holds again within its cooldown sends nothing" "$out" "firing 'cool'"
 
 rm -f "$work/metrics.db"
 alert_run "uptime_seconds > 0" - - /bin/true
-alert_run "uptime_seconds < 0" - - /bin/false
-alert_run "uptime_seconds < 0" - - /bin/false
+alert_run "uptime_seconds <= 0" - - /bin/false
+alert_run "uptime_seconds <= 0" - - /bin/false
 check_has "a resolved message that no action delivers is sent again on the next run" "$out" \
     "resolved 'cool'"
 

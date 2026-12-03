@@ -463,8 +463,8 @@ static int reply_ok(const head_t *h)
 /* Holds the longest body, grafana's, when the longest name, host and metric need no escaping. */
 #define BODY_SIZE 3072
 
-/* Holds each piece of an alertmanager or grafana body, even a name or a host whose every byte JSON
- * escapes to six. */
+/* Holds each piece of a json, alertmanager or grafana body, even a name or a host whose every byte
+ * JSON escapes to six. */
 #define PIECE_SIZE 1024
 
 static_assert(6 * sizeof(((alert_cfg_t *)0)->name) <= PIECE_SIZE &&
@@ -521,14 +521,57 @@ static void out_json(out_t *out, const char *src)
     out->len = piece_len >= 0 ? out->len + piece_len : -1;
 }
 
+/* alerts_evaluate checks only values from 0 to below it. */
+#define VALUE_LIMIT 1e12
+static_assert(WHEN_DIGITS == 12, "VALUE_LIMIT is 10 to the WHEN_DIGITS");
+
+/* Holds any threshold, and any value below VALUE_LIMIT with two decimals more than a threshold. */
+#define NUMBER_SIZE (WHEN_DIGITS + 1 + WHEN_DECIMALS + 2 + 1)
+
+static void write_threshold(char text[static NUMBER_SIZE], const alert_cfg_t *alert)
+{
+    snprintf(text, NUMBER_SIZE, "%.*f", alert->threshold_decimals, alert->threshold);
+}
+
+/* Writes the value with at most two decimals more than the threshold, rounded, and one step away
+ * from the threshold where rounding would make the two read as equal. */
+static void write_value(char text[static NUMBER_SIZE], const alert_cfg_t *alert, double value)
+{
+    int decimals = alert->threshold_decimals + 2;
+
+    snprintf(text, NUMBER_SIZE, "%.*f", decimals, value);
+
+    double rounded = strtod(text, NULL);
+
+    if (rounded == alert->threshold && value != alert->threshold) {
+        double step = 1.0;
+
+        for (int i = 0; i < decimals; i++)
+            step /= 10.0;
+
+        snprintf(text, NUMBER_SIZE, "%.*f", decimals,
+                 value < alert->threshold ? rounded - step : rounded + step);
+    }
+
+    char *end = text + strlen(text);
+
+    while (end[-1] == '0')
+        *--end = '\0';
+    if (end[-1] == '.')
+        *--end = '\0';
+}
+
 /* Appends what the metric did: "disk_available_percent 7.7 < 10", with "12.3, no longer < 10" on
  * a resolve. */
 static void out_condition(out_t *out, const alert_cfg_t *alert, const char *status, double value)
 {
-    int resolved = strcmp(status, "resolved") == 0;
+    int  resolved = strcmp(status, "resolved") == 0;
+    char threshold_text[NUMBER_SIZE], value_text[NUMBER_SIZE];
 
-    out_printf(out, "%s %.6g%s %s %.6g", alert->metric, value, resolved ? ", no longer" : "",
-               alert->op, alert->threshold);
+    write_threshold(threshold_text, alert);
+    write_value(value_text, alert, value);
+    out_printf(out, "%s %s%s %s %s", alert->metric, value_text, resolved ? ", no longer" : "",
+               alert->op, threshold_text);
 }
 
 /* Appends an alert's line without its status: "disk_available_percent 7.7 < 10 on my-server",
@@ -644,11 +687,11 @@ static int group_body(const alert_cfg_t *alert, const char *status, double value
     const char *const pairs[][2] = {{"alertname", alert->name}, {"instance", hostname}};
     char              summary[PIECE_SIZE];
     out_t             summary_out = {.size = sizeof(summary), .start = summary};
-    char              title[PIECE_SIZE], value_text[32];
+    char              title[PIECE_SIZE], value_text[NUMBER_SIZE];
 
     iso_time(now, now_iso, sizeof(now_iso));
     snprintf(fingerprint_hex, sizeof(fingerprint_hex), "%016" PRIx64, fingerprint(pairs, 2));
-    snprintf(value_text, sizeof(value_text), "%.6g", value);
+    write_value(value_text, alert, value);
     out_condition(&condition_out, alert, status, value);
     out_summary(&summary_out, alert, status, value, hostname);
 
@@ -711,6 +754,29 @@ static int grafana_body(const alert_cfg_t *alert, const char *status, double val
                         size_t size)
 {
     return group_body(alert, status, value, hostname, started, now, GRAFANA_TEMPLATE, body, size);
+}
+
+/* The json format's body. Returns its length, or -1 when it does not fit. */
+static int json_body(const alert_cfg_t *alert, const char *status, double value,
+                     const char *hostname, const char *timestamp, char *body, size_t size)
+{
+    /* The name and the host are free-form; the metric and the operator are checked at load. */
+    char json_host[PIECE_SIZE], json_name[PIECE_SIZE];
+    char threshold_text[NUMBER_SIZE], value_text[NUMBER_SIZE];
+
+    if (json_escape(json_host, sizeof(json_host), hostname) < 0 ||
+        json_escape(json_name, sizeof(json_name), alert->name) < 0)
+        return -1;
+
+    write_threshold(threshold_text, alert);
+    write_value(value_text, alert, value);
+
+    return fit_printf(body, size,
+                      "{\"alert\":\"%s\",\"status\":\"%s\",\"metric\":\"%s\","
+                      "\"value\":%s,\"threshold\":%s,\"operator\":\"%s\","
+                      "\"timestamp\":\"%s\",\"hostname\":\"%s\"}",
+                      json_name, status, alert->metric, value_text, threshold_text, alert->op,
+                      timestamp, json_host);
 }
 
 /* `src` with `&`, `<` and `>` written `&amp;`, `&lt;` and `&gt;`, since Slack reads a `<...>` as a
@@ -786,24 +852,9 @@ static int post_webhook(const config_t *cfg, const alert_cfg_t *alert, const cha
     const char *media_type = "application/json";
 
     switch (alert->format) {
-    case ALERT_FORMAT_JSON: {
-        /* The name and the host are free-form; the metric and the operator are checked at load. */
-        char ehost[512], ename[256];
-
-        if (json_escape(ehost, sizeof(ehost), cfg->title) < 0 ||
-            json_escape(ename, sizeof(ename), alert->name) < 0) {
-            fprintf(stderr, "alerts: '%.32s' does not fit escaped; webhook skipped\n", alert->name);
-            return 0;
-        }
-
-        blen = fit_printf(body, sizeof(body),
-                          "{\"alert\":\"%s\",\"status\":\"%s\",\"metric\":\"%s\","
-                          "\"value\":%.6g,\"threshold\":%.6g,\"operator\":\"%s\","
-                          "\"timestamp\":\"%s\",\"hostname\":\"%s\"}",
-                          ename, status, alert->metric, value, alert->threshold, alert->op,
-                          timestamp, ehost);
+    case ALERT_FORMAT_JSON:
+        blen = json_body(alert, status, value, cfg->title, timestamp, body, sizeof(body));
         break;
-    }
     case ALERT_FORMAT_ALERTMANAGER:
         blen =
             alertmanager_body(alert, status, value, cfg->title, started, now, body, sizeof(body));
@@ -897,12 +948,15 @@ static int post_webhook(const config_t *cfg, const alert_cfg_t *alert, const cha
          * reports as an error even though the POST did arrive. */
         if (br_sslio_write_all(&ioc, req, (size_t)rlen) != 0 || br_sslio_flush(&ioc) != 0) {
             tls_failed = 1;
+
             int err = br_ssl_engine_last_error(&sc.eng);
+
             if (in_time(&conn))
                 fprintf(stderr, "alerts: webhook to %s not delivered, TLS error %d%s\n", host, err,
                         tls_error_name(err));
         } else {
             int got;
+
             while ((got = br_sslio_read(&ioc, buf, sizeof(buf))) > 0)
                 keep_head(&head, buf, (size_t)got);
 
@@ -935,19 +989,20 @@ static int post_webhook(const config_t *cfg, const alert_cfg_t *alert, const cha
 
 static int run_command(const alert_cfg_t *alert, const char *status, double value)
 {
-    char val_str[32], thr_str[32];
-    snprintf(val_str, sizeof(val_str), "%.6g", value);
-    snprintf(thr_str, sizeof(thr_str), "%.6g", alert->threshold);
+    char threshold_text[NUMBER_SIZE], value_text[NUMBER_SIZE];
+
+    write_threshold(threshold_text, alert);
+    write_value(value_text, alert, value);
 
     setenv("MINIMONI_ALERT_NAME", alert->name, 1);
     setenv("MINIMONI_ALERT_STATUS", status, 1);
     setenv("MINIMONI_ALERT_METRIC", alert->metric, 1);
-    setenv("MINIMONI_ALERT_VALUE", val_str, 1);
-    setenv("MINIMONI_ALERT_THRESHOLD", thr_str, 1);
+    setenv("MINIMONI_ALERT_VALUE", value_text, 1);
+    setenv("MINIMONI_ALERT_THRESHOLD", threshold_text, 1);
     setenv("MINIMONI_ALERT_OPERATOR", alert->op, 1);
 
-    /* alert->command is a static value from the operator's config; the dynamic alert
-     * data is exported via the MINIMONI_ALERT_* env vars above, never the string. */
+    /* alert->command is a static value from the operator's config; the alert's data reaches it
+     * only through the MINIMONI_ALERT_* env vars above. */
     /* NOLINTNEXTLINE(bugprone-command-processor) no untrusted input reaches the command */
     int ret = system(alert->command);
 
@@ -996,7 +1051,8 @@ int alerts_evaluate(db_t *db, const config_t *cfg, const db_row_t *row, double t
     if (cfg->alert_count == 0)
         return 0;
 
-    time_t now = time(NULL);
+    static unsigned char out_of_range[MAX_ALERTS]; /* 1 once logged, until a value in range */
+    time_t               now = time(NULL);
 
     for (int i = 0; i < cfg->alert_count; i++) {
         const alert_cfg_t *alert = &cfg->alerts[i];
@@ -1007,6 +1063,18 @@ int alerts_evaluate(db_t *db, const config_t *cfg, const db_row_t *row, double t
 
         if (!valid)
             continue;
+
+        if (!(value >= 0 && value < VALUE_LIMIT)) {
+            if (!out_of_range[i])
+                fprintf(stderr,
+                        "alerts: '%s': the value is out of range; skipped until it is back\n",
+                        alert->name);
+
+            out_of_range[i] = 1;
+            continue;
+        }
+
+        out_of_range[i] = 0;
 
         int  holds = eval_op(value, alert->op, alert->threshold);
         char started[24] = "";
@@ -1024,13 +1092,17 @@ int alerts_evaluate(db_t *db, const config_t *cfg, const db_row_t *row, double t
             continue;
 
         const char *status = step == ALERT_FIRE ? "firing" : "resolved";
+        char        threshold_text[NUMBER_SIZE], value_text[NUMBER_SIZE];
+
+        write_threshold(threshold_text, alert);
+        write_value(value_text, alert, value);
 
         if (step == ALERT_FIRE)
-            fprintf(stderr, "alerts: firing '%s' (%.6g %s %.6g)\n", alert->name, value, alert->op,
-                    alert->threshold);
+            fprintf(stderr, "alerts: firing '%s' (%s %s %s)\n", alert->name, value_text, alert->op,
+                    threshold_text);
         else
-            fprintf(stderr, "alerts: resolved '%s' (%.6g, no longer %s %.6g)\n", alert->name, value,
-                    alert->op, alert->threshold);
+            fprintf(stderr, "alerts: resolved '%s' (%s, no longer %s %s)\n", alert->name,
+                    value_text, alert->op, threshold_text);
 
         /* The state changes only if an action succeeded; otherwise the message is sent again next
          * cycle. */

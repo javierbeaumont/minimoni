@@ -380,9 +380,23 @@ static int test_alert_with_equals_operator_fails(void)
                       "config: alert[0]: '==' is not supported; use '<= 0' to check for zero") &&
                    fails_with("[[alert]]\nwhen = \"load_1m==0\"\nwebhook = \"w\"\n",
                               "config: alert[0]: '==' is not supported; use '<= 0' to check for "
-                              "zero") &&
-                   fails_with("[[alert]]\nwhen = \"temp_degrees == 0\"\nwebhook = \"w\"\n",
-                              "config: alert[0]: '==' is not supported; use '>=' or '<='; aborting")
+                              "zero")
+               ? 0
+               : 1;
+}
+
+/* alerts_evaluate skips a value below 0. */
+static int test_alert_with_less_than_0_fails(void)
+{
+    config_t cfg;
+
+    return fails_with(
+               "[[alert]]\nwhen = \"temp_degrees < 0\"\nwebhook = \"w\"\n",
+               "config: alert[0]: when \"temp_degrees < 0\": values below 0 are not checked; "
+               "aborting") &&
+                   fails_with("[[alert]]\nwhen = \"load_1m<0.000\"\nwebhook = \"w\"\n",
+                              "values below 0 are not checked") &&
+                   load_cfg(&cfg, "[[alert]]\nwhen = \"load_1m < 0.001\"\nwebhook = \"w\"\n") == 0
                ? 0
                : 1;
 }
@@ -576,29 +590,40 @@ static int test_alert_decimal_numbers_load(void)
     return cfg.alerts[0].threshold == 1.05 && cfg.alerts[1].threshold == 1.9 ? 0 : 1;
 }
 
-static int test_when_number_of_23_characters_loads(void)
+static int test_when_number_of_12_digits_up_to_3_decimals_loads(void)
 {
     config_t cfg;
 
-    if (load_cfg(&cfg, "[[alert]]\nwhen = \"net_rx_bps > 12345678901234567890123\"\n"
-                       "webhook = \"w\"\n") != 0)
+    if (load_cfg(&cfg, "[[alert]]\nwhen = \"net_rx_bps > 999999999999\"\nwebhook = \"w\"\n"
+                       "[[alert]]\nwhen = \"load_1m > 999999999.999\"\nwebhook = \"w\"\n"
+                       "[[alert]]\nwhen = \"load_5m > 90.50\"\nwebhook = \"w\"\n") != 0)
         return 1;
 
-    return cfg.alerts[0].threshold > 1.2e22 ? 0 : 1;
+    return cfg.alerts[0].threshold == 999999999999 && cfg.alerts[0].threshold_decimals == 0 &&
+                   cfg.alerts[1].threshold == 999999999.999 &&
+                   cfg.alerts[1].threshold_decimals == 3 && cfg.alerts[2].threshold == 90.5 &&
+                   cfg.alerts[2].threshold_decimals == 2
+               ? 0
+               : 1;
 }
 
-/* A metric of 32 characters, longer than any, is reported as unknown, and a number of 24 as too
- * long. */
+/* A metric of 32 characters, longer than any, is reported as unknown, and a number of 13 digits or
+ * of 4 decimals as too long. */
 static int test_when_parts_too_long_fail(void)
 {
     return fails_with("[[alert]]\nwhen = \"disk_available_percent_of_disk_1 > 1\"\n"
                       "webhook = \"w\"\n",
                       "config: alert[0]: unknown metric 'disk_available_percent_of_disk_1'; "
                       "aborting") &&
-                   fails_with("[[alert]]\nwhen = \"load_1m > 123456789012345678901234\"\n"
-                              "webhook = \"w\"\n",
-                              "config: alert[0]: when \"load_1m > 123456789012345678901234\": "
-                              "the number is 24 characters; the maximum is 23; aborting")
+                   fails_with("[[alert]]\nwhen = \"load_1m > 1234567890123\"\nwebhook = \"w\"\n",
+                              "config: alert[0]: when \"load_1m > 1234567890123\": the number "
+                              "may have at most 12 digits, up to 3 of them decimals; aborting") &&
+                   fails_with("[[alert]]\nwhen = \"load_1m > 1234567890.123\"\nwebhook = \"w\"\n",
+                              "config: alert[0]: when \"load_1m > 1234567890.123\": the number "
+                              "may have at most 12 digits, up to 3 of them decimals; aborting") &&
+                   fails_with("[[alert]]\nwhen = \"load_1m > 0.0001\"\nwebhook = \"w\"\n",
+                              "config: alert[0]: when \"load_1m > 0.0001\": the number may have "
+                              "at most 12 digits, up to 3 of them decimals; aborting")
                ? 0
                : 1;
 }
@@ -1308,6 +1333,7 @@ static const test_t ALL_TESTS[] = {
     T(alert_with_negative_number_fails),
     T(alert_with_unknown_operator_fails),
     T(alert_with_equals_operator_fails),
+    T(alert_with_less_than_0_fails),
     T(alert_that_is_not_a_table_fails),
     T(alert_without_action_fails),
     T(alert_when_not_a_string_fails),
@@ -1321,7 +1347,7 @@ static const test_t ALL_TESTS[] = {
     T(alert_invalid_cooldown_keeps_the_default),
     T(destination_not_a_string_fails),
     T(alert_decimal_numbers_load),
-    T(when_number_of_23_characters_loads),
+    T(when_number_of_12_digits_up_to_3_decimals_loads),
     T(when_parts_too_long_fail),
     T(alerts_as_an_array_fails),
     T(alert_keys_in_alerts_fail),

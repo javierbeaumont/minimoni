@@ -575,16 +575,16 @@ Every alert needs `when` and a `command` or `webhook` (or both), its own or from
 alert replaces the one in `[alerts]`, and an empty `command`, `cooldown` or `webhook` clears it.
 
 `when` is a metric from the table below, an operator (`>`, `<`, `>=` or `<=`) and a threshold (a
-plain decimal number, 0 or more, of at most 23 characters) in the metric's own unit; spaces around
-the operator are optional. An alert whose `name` is missing, empty or not a string (which warns) is
-named after its condition, with one space on each side of the operator. Two alerts with one name
-fail the load, since an alert's state is kept by name.
+plain decimal number, 0 or more, of at most 12 digits, up to 3 of them decimals) in the metric's own
+unit; spaces around the operator are optional. An alert whose `name` is missing, empty or not a
+string (which warns) is named after its condition, with one space on each side of the operator. Two
+alerts with one name fail the load, since an alert's state is kept by name.
 
-A missing or malformed `when`, an unknown metric or operator, a `command` or `webhook` that is not a
-string, a `format` other than `json`, `alertmanager`, `grafana`, `slack` or `text`, or an entry that
-is not a table fails the load, and the error says which alert. So does any unknown key in an alert
-or in `[alerts]`, such as `webhok`. `when` and `name` go only in an alert: in `[alerts]` they fail
-the load.
+A missing or malformed `when`, an unknown metric or operator, `< 0` (it never holds), a `command` or
+`webhook` that is not a string, a `format` other than `json`, `alertmanager`, `grafana`, `slack` or
+`text`, or an entry that is not a table fails the load, and the error says which alert. So does any
+unknown key in an alert or in `[alerts]`, such as `webhok`. `when` and `name` go only in an alert:
+in `[alerts]` they fail the load.
 
 **Available metrics** (any other name fails the load):
 
@@ -682,6 +682,12 @@ with `alertmanager`; Better Stack and Grafana IRM take it too. ntfy's `priority`
 ending work as with `alertmanager`. ntfy's `alertmanager` and `grafana` templates need ntfy 2.14.0
 or later.
 
+Every format, the command's variables and the log write the threshold with the decimals written in
+`when`, and the value with at most two decimals more, never with an exponent. The value is rounded,
+and moved away from the threshold when rounding would make the two read as equal: 9.99993 against
+`< 10` reads `9.99 < 10`. Only values from 0 to below 1e12 are checked; any other, such as a
+temperature below 0 degrees, is skipped, and the log says so once until the value is back in range.
+
 A webhook needs outbound HTTP access from the server. A delivery that takes over 10 s, DNS and
 connect included, is given up. A name or a `title` full of characters to escape can make a body too
 long to send. The log reports both.
@@ -734,8 +740,8 @@ MINIMONI_ALERT_THRESHOLD=0
 MINIMONI_ALERT_VALUE=0.42
 ```
 
-Change `when` to `load_1m < 0` and collect again: `alert.txt` then says `resolved`. Without `name`,
-changing `when` would rename the alert, which resolves it with no message.
+Change `when` to `load_1m > 1000` and collect again: `alert.txt` then says `resolved`. Without
+`name`, changing `when` would rename the alert, which resolves it with no message.
 
 A message counts only when at least one of the alert's actions succeeds: a webhook that gets a 2xx
 reply, or a command that exits 0. If none succeeds, the message is sent again on the next cycle. An
