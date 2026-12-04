@@ -393,7 +393,8 @@ dashboard's colors: yellow from 80 % of it and red from 90 %, counted from the s
 set, it wins over the one the sensor reports, which may mean something else: a Raspberry Pi 4, for
 example, reports 110 °C, where the kernel shuts it down, but its firmware slows it down from 80 °C,
 so `temp_critical = 80` measures against that. Unset, the sensor's applies, or 85 °C (185 °F) when
-it reports none. It must be above 0 °C (32 °F), or it is ignored with a warning.
+it reports none. It must be above 0 °C (32 °F) and at most 1000 °C (1832 °F); any other number
+fails the load.
 
 **`net_max_speed`**: the link ceiling in Mbit/s. It is the 100 % of the `net_rx_percent` and
 `net_tx_percent` alerts and of the dashboard's net `"%"` units, and anchors its semaphore: yellow at

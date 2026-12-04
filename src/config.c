@@ -441,7 +441,6 @@ int config_load(config_t *cfg, const char *path)
 
     if (has_nul(root, key_path, sizeof(key_path))) {
         toml_free(res);
-
         return -1;
     }
 
@@ -452,19 +451,22 @@ int config_load(config_t *cfg, const char *path)
     too_long |= str_copy(cfg->listen, sizeof(cfg->listen), v, "server.listen") != 0;
 
     v = toml_seek(root, "server.max_dashboards");
-    if (v.type == TOML_INT64 && v.u.int64 >= 1 && v.u.int64 <= 256)
+
+    if (v.type == TOML_INT64 && v.u.int64 >= 1 && v.u.int64 <= 256) {
         cfg->max_dashboards = (int)v.u.int64;
-    else if (v.type == TOML_INT64 && v.u.int64 < 1) {
+    } else if (v.type == TOML_INT64 && v.u.int64 < 1) {
         fprintf(stderr, "config: max_dashboards must be >= 1 (got %ld); aborting\n",
                 (long)v.u.int64);
         toml_free(res);
 
         return -1;
-    } else if (v.type == TOML_INT64)
+    } else if (v.type == TOML_INT64) {
         fprintf(stderr, "config: max_dashboards must be <= 256 (got %ld); using default\n",
                 (long)v.u.int64);
+    }
 
     v = toml_seek(root, "server.sse_keepalive");
+
     if (v.type == TOML_INT64 && v.u.int64 > 0)
         cfg->sse_keepalive_seconds = to_int(v.u.int64);
     else if (v.type == TOML_INT64)
@@ -511,6 +513,7 @@ int config_load(config_t *cfg, const char *path)
     too_long |= str_copy(cfg->disk_path, sizeof(cfg->disk_path), v, "collect.disk_path") != 0;
 
     struct statvfs disk_stat;
+
     if (v.type == TOML_STRING && statvfs(cfg->disk_path, &disk_stat) != 0) {
         fprintf(stderr, "config: collect.disk_path '%s': %s; aborting\n", cfg->disk_path,
                 strerror(errno));
@@ -519,8 +522,9 @@ int config_load(config_t *cfg, const char *path)
         return -1;
     }
 
-    /* An unknown scale fails the load, as the temperature thresholds would be misread */
+    /* With an unknown scale the temperature thresholds would be misread. */
     v = toml_seek(root, "collect.temp_scale");
+
     if (v.type == TOML_STRING) {
         if (strcmp(v.u.s, "celsius") != 0 && strcmp(v.u.s, "fahrenheit") != 0) {
             fprintf(stderr,
@@ -537,19 +541,27 @@ int config_load(config_t *cfg, const char *path)
 
     /* Given in temp_scale, kept in °C like the trip points sysfs gives */
     v = toml_seek(root, "collect.temp_critical");
+
     if (v.type == TOML_FP64 || v.type == TOML_INT64) {
-        double critical = v.type == TOML_FP64 ? v.u.fp64 : (double)v.u.int64;
+        double given = v.type == TOML_FP64 ? v.u.fp64 : (double)v.u.int64;
+        double critical = cfg->temp_scale[0] == 'f' ? (given - 32.0) * 5.0 / 9.0 : given;
 
-        if (cfg->temp_scale[0] == 'f')
-            critical = (critical - 32.0) * 5.0 / 9.0;
+        /* A value that rounds to 0 as a float would read as unset. */
+        if (!(critical > 0 && critical <= 1000 && (float)critical > 0)) {
+            fprintf(stderr,
+                    "config: temp_critical must be above 0 °C (32 °F) and at most 1000 °C "
+                    "(1832 °F) (got %.15g); aborting\n",
+                    given);
+            toml_free(res);
 
-        if (critical > 0)
-            cfg->temp_critical = (float)critical;
-        else
-            fprintf(stderr, "config: temp_critical must be above 0 °C (32 °F); ignored\n");
+            return -1;
+        }
+
+        cfg->temp_critical = (float)critical;
     }
 
     v = toml_seek(root, "collect.net_max_speed");
+
     if (v.type == TOML_INT64 && v.u.int64 > 0 && v.u.int64 <= 1000000)
         cfg->net_max_speed = (int)v.u.int64;
     else if (v.type == TOML_INT64)
@@ -566,10 +578,12 @@ int config_load(config_t *cfg, const char *path)
         default_title(cfg->title, sizeof(cfg->title));
 
     v = toml_seek(root, "dashboard.show_footer");
+
     if (v.type == TOML_BOOLEAN)
         cfg->show_footer = v.u.boolean ? 1 : 0;
 
     v = toml_seek(root, "dashboard.theme");
+
     if (v.type == TOML_STRING) {
         if (strcmp(v.u.s, "light") == 0 || strcmp(v.u.s, "dark") == 0 || strcmp(v.u.s, "auto") == 0)
             too_long |= str_copy(cfg->theme, sizeof(cfg->theme), v, "dashboard.theme") != 0;
@@ -578,6 +592,7 @@ int config_load(config_t *cfg, const char *path)
     }
 
     v = toml_seek(root, "dashboard.refresh");
+
     if (v.type == TOML_INT64 && v.u.int64 > 0)
         cfg->refresh_seconds = to_int(v.u.int64);
     else if (v.type == TOML_INT64)
@@ -617,6 +632,7 @@ int config_load(config_t *cfg, const char *path)
     unit_copy(cfg->uptime_unit, sizeof(cfg->uptime_unit), v, "uptime_unit", UPTIME_UNITS);
 
     v = toml_seek(root, "dashboard.charts");
+
     if (v.type == TOML_ARRAY) {
         if (v.u.arr.size == 0) {
             cfg->chart_count = -1; /* explicit empty: hide all */
@@ -628,6 +644,7 @@ int config_load(config_t *cfg, const char *path)
                     continue;
 
                 char *dst = cfg->charts[cfg->chart_count];
+
                 if (str_copy(dst, sizeof(cfg->charts[0]), entry, "dashboard.charts[%d]", i) != 0)
                     too_long = 1;
                 else if (known_name(dst, CHART_NAMES, "charts", i))
@@ -637,6 +654,7 @@ int config_load(config_t *cfg, const char *path)
     }
 
     v = toml_seek(root, "dashboard.cards");
+
     if (v.type == TOML_ARRAY) {
         if (v.u.arr.size == 0) {
             cfg->card_count = -1; /* explicit empty: hide all */
@@ -648,6 +666,7 @@ int config_load(config_t *cfg, const char *path)
                     continue;
 
                 char *dst = cfg->cards[cfg->card_count];
+
                 if (str_copy(dst, sizeof(cfg->cards[0]), entry, "dashboard.cards[%d]", i) != 0)
                     too_long = 1;
                 else if (known_name(dst, CARD_NAMES, "cards", i))
@@ -713,7 +732,7 @@ int config_load(config_t *cfg, const char *path)
         if (count > 0) {
             cfg->range_count = count;
         } else {
-            /* Every entry was rejected: fail loud rather than fall back to the defaults. */
+            /* The default ranges would replace the ones the config gives. */
             fprintf(stderr, "config: dashboard.ranges has no valid entries (all rejected or "
                             "< interval); aborting\n");
             toml_free(res);

@@ -181,19 +181,20 @@ function parseTable(text, name) {
 const parseDashboard = (text) => parseTable(text, 'dashboard');
 
 /* The critical trip point set in [collect], given in temp_scale and returned in °C; null when unset
- * or not above 0 °C, as config.c ignores it then. */
-function collectTempCritical(c) {
-  const v = Number('temp_critical' in c ? c.temp_critical : NaN);
-  const celsius = c.temp_scale === 'fahrenheit' ? ((v - 32) * 5) / 9 : v;
+ * or outside what config.c accepts. */
+function collectTempCritical(collect) {
+  const critical = typeof collect.temp_critical === 'number' ? collect.temp_critical : NaN;
+  const celsius = collect.temp_scale === 'fahrenheit' ? ((critical - 32) * 5) / 9 : critical;
 
-  return Number.isFinite(celsius) && celsius > 0 ? celsius : null;
+  return celsius > 0 && celsius <= 1000 && Math.fround(celsius) > 0 ? celsius : null;
 }
 
-/* Net percent reference in Mbit/s, from [collect]; 0 means unset, so the detected link is used. */
-function collectNetMaxSpeed(c) {
-  const v = Number('net_max_speed' in c ? c.net_max_speed : 0);
+/* Net percent reference in Mbit/s, from [collect]; 0 when unset or not a whole number in
+ * 1..1000000, so the detected link is used. */
+function collectNetMaxSpeed(collect) {
+  const speed = collect.net_max_speed;
 
-  return Number.isFinite(v) && v > 0 ? v : 0;
+  return Number.isInteger(speed) && speed > 0 && speed <= 1000000 ? speed : 0;
 }
 
 function loadConfig(filepath) {

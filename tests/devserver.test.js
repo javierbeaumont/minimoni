@@ -651,22 +651,36 @@ test('unitsFor: swap I/O in bytes takes the busier direction; in "ram" no unit',
   assert.ok(!('swap_io' in unitsFor(io, configFields({ swap_io_chart_unit: 'ram' }))));
 });
 
-test('collectNetMaxSpeed: valid, non-positive, absent', () => {
+test('collectNetMaxSpeed: valid, non-positive, past 1000000, not an integer, absent', () => {
   assert.strictEqual(collectNetMaxSpeed({ net_max_speed: 300 }), 300);
+  assert.strictEqual(collectNetMaxSpeed({ net_max_speed: 1000000 }), 1000000);
   assert.strictEqual(collectNetMaxSpeed({ net_max_speed: 0 }), 0);
+  assert.strictEqual(collectNetMaxSpeed({ net_max_speed: -300 }), 0);
+  assert.strictEqual(collectNetMaxSpeed({ net_max_speed: 1000001 }), 0);
+  assert.strictEqual(collectNetMaxSpeed({ net_max_speed: 300.5 }), 0);
+  assert.strictEqual(collectNetMaxSpeed({ net_max_speed: '300' }), 0);
   assert.strictEqual(collectNetMaxSpeed({}), 0);
 });
 
-test('collectTempCritical: valid, non-positive, absent', () => {
+test('collectTempCritical: valid, non-positive, not a number, absent', () => {
   assert.strictEqual(collectTempCritical({ temp_critical: 90 }), 90);
   assert.strictEqual(collectTempCritical({ temp_critical: 0 }), null);
   assert.strictEqual(collectTempCritical({ temp_critical: -5 }), null);
+  assert.strictEqual(collectTempCritical({ temp_critical: '90' }), null);
+  assert.strictEqual(collectTempCritical({ temp_critical: true }), null);
   assert.strictEqual(collectTempCritical({}), null);
 });
 
 test('collectTempCritical: in Fahrenheit, given in °F and returned in °C', () => {
   assert.strictEqual(collectTempCritical({ temp_scale: 'fahrenheit', temp_critical: 194 }), 90);
   assert.strictEqual(collectTempCritical({ temp_scale: 'fahrenheit', temp_critical: 20 }), null);
+});
+
+test('collectTempCritical: at most 1000 °C (1832 °F) and not 0 as a float', () => {
+  assert.strictEqual(collectTempCritical({ temp_critical: 1000 }), 1000);
+  assert.strictEqual(collectTempCritical({ temp_scale: 'fahrenheit', temp_critical: 1832 }), 1000);
+  assert.strictEqual(collectTempCritical({ temp_critical: 1000.5 }), null);
+  assert.strictEqual(collectTempCritical({ temp_critical: 1e-300 }), null);
 });
 
 test('configFields: defaults, memory rename, overrides', () => {

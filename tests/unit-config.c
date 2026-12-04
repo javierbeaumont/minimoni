@@ -789,35 +789,60 @@ static int test_temp_critical_float_and_int(void)
     return cfg.temp_critical > 89.9f && cfg.temp_critical < 90.1f ? 0 : 1;
 }
 
-/* A critical not above 0 is ignored, with a warning, so the sensor's applies. */
-static int test_temp_critical_not_above_zero_is_ignored(void)
+#define TEMP_CRITICAL_REFUSED(got)                                                                 \
+    "temp_critical must be above 0 °C (32 °F) and at most 1000 °C (1832 °F) "                      \
+    "(got " got "); aborting"
+
+static int test_temp_critical_not_above_0_fails_the_load(void)
 {
     config_t cfg;
     char     err[512];
+    int      rc = load_cfg_err(&cfg, "[collect]\ntemp_critical = -5\n", err, sizeof(err));
 
-    if (load_cfg_err(&cfg, "[collect]\ntemp_critical = -5\n", err, sizeof(err)) != 0)
-        return 1;
-
-    return strstr(err, "temp_critical must be above 0 °C (32 °F); ignored") &&
-                   cfg.temp_critical == 0.0f
-               ? 0
-               : 1;
+    return rc == -1 && strstr(err, TEMP_CRITICAL_REFUSED("-5")) ? 0 : 1;
 }
 
-/* The bound is 0 °C in Fahrenheit too: 20 °F is below it, so it is ignored, with a warning. */
-static int test_temp_critical_below_0c_in_fahrenheit_is_ignored(void)
+/* A critical that rounds to 0 as a float would read as unset. */
+static int test_temp_critical_that_rounds_to_0_fails_the_load(void)
+{
+    config_t cfg;
+    char     err[512];
+    int      rc = load_cfg_err(&cfg, "[collect]\ntemp_critical = 1e-300\n", err, sizeof(err));
+
+    return rc == -1 && strstr(err, TEMP_CRITICAL_REFUSED("1e-300")) ? 0 : 1;
+}
+
+static int test_temp_critical_above_1000_c_fails_the_load(void)
+{
+    config_t cfg;
+    char     err[512];
+    int      rc = load_cfg_err(&cfg, "[collect]\ntemp_critical = 1000.0001\n", err, sizeof(err));
+
+    return rc == -1 && strstr(err, TEMP_CRITICAL_REFUSED("1000.0001")) ? 0 : 1;
+}
+
+static int test_temp_critical_of_1000_c_or_1832_f_is_kept(void)
+{
+    config_t cfg;
+
+    if (load_cfg(&cfg, "[collect]\ntemp_critical = 1000\n") != 0 || cfg.temp_critical != 1000.0f)
+        return 1;
+
+    if (load_cfg(&cfg, "[collect]\ntemp_scale = \"fahrenheit\"\ntemp_critical = 1832\n") != 0)
+        return 1;
+
+    return cfg.temp_critical == 1000.0f ? 0 : 1;
+}
+
+/* The lower bound is 0 °C in Fahrenheit too: 20 °F is below it. */
+static int test_temp_critical_below_0_c_in_fahrenheit_fails_the_load(void)
 {
     config_t    cfg;
     char        err[512];
     const char *toml = "[collect]\ntemp_scale = \"fahrenheit\"\ntemp_critical = 20\n";
+    int         rc = load_cfg_err(&cfg, toml, err, sizeof(err));
 
-    if (load_cfg_err(&cfg, toml, err, sizeof(err)) != 0)
-        return 1;
-
-    return strstr(err, "temp_critical must be above 0 °C (32 °F); ignored") &&
-                   cfg.temp_critical == 0.0f
-               ? 0
-               : 1;
+    return rc == -1 && strstr(err, TEMP_CRITICAL_REFUSED("20")) ? 0 : 1;
 }
 
 /* In Fahrenheit the critical is given in Fahrenheit: 194 °F is 90 °C. */
@@ -1520,8 +1545,11 @@ static const test_t ALL_TESTS[] = {
     T(dashboard_refresh_past_int_max_clamps),
     T(temp_critical_unset_by_default),
     T(temp_critical_float_and_int),
-    T(temp_critical_not_above_zero_is_ignored),
-    T(temp_critical_below_0c_in_fahrenheit_is_ignored),
+    T(temp_critical_not_above_0_fails_the_load),
+    T(temp_critical_that_rounds_to_0_fails_the_load),
+    T(temp_critical_above_1000_c_fails_the_load),
+    T(temp_critical_of_1000_c_or_1832_f_is_kept),
+    T(temp_critical_below_0_c_in_fahrenheit_fails_the_load),
     T(temp_critical_in_fahrenheit),
     T(temp_critical_fallback_is_unknown),
     T(temp_units_degrees_by_default),
