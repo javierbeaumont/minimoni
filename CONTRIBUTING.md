@@ -46,9 +46,14 @@ The filename prefix says which tier a suite belongs to. A `unit-*` suite links n
 `integration-*` suite wires real components together in process. An `e2e-*` suite drives the built
 binary, with real ports and real peers.
 
-Two files under `tests/` are deliberately unprefixed: `mirror-consolidate.sh` compares two copies
-of one function that are duplicated on purpose, and `runner.h` is the harness the C suites share.
-Neither is a test tier.
+These files under `tests/` are not a test tier, so they take no prefix:
+
+- `config-helpers.h`: the fixtures the config suites share.
+- `contract-units.c`: the reference values the JS mirror of `src/units.c` is checked against.
+- `embed.h`: a stand-in for the generated dashboard bundle.
+- `ignore-sigchld.c`: a launcher that runs a program with SIGCHLD ignored.
+- `mirror-consolidate.sh`: a check that two copies of one function, duplicated on purpose, match.
+- `runner.h`: the harness the C suites share.
 
 Some checks run before each release rather than on every push, and a failure blocks it; run them
 by hand after changing what they cover. The source builds on Fedora 44 and Ubuntu 26.04 run

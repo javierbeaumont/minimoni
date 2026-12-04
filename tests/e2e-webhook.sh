@@ -19,8 +19,8 @@
 # along with minimoni. If not, see <https://www.gnu.org/licenses/>.
 
 # Webhook delivery over the wire: asserts that an `https://` webhook completes a real TLS handshake,
-# verified against a test CA or unverified under the opt-out, and that the POST arrives. Needs socat
-# to terminate TLS.
+# verified against a test CA or unverified under the opt-out, and that the POST arrives. Needs cc to
+# build a launcher, openssl to make the certificates, and socat to terminate TLS.
 set -u
 
 BIN=./minimoni
@@ -43,7 +43,7 @@ SELF_LEAF_PORT=18115
 pass=0
 fail=0
 
-for tool in socat openssl; do
+for tool in cc openssl socat; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "  $tool not found in PATH; install it to run webhook tests" >&2
         exit 2
@@ -317,7 +317,7 @@ done
 
 # An alert counts as firing only once an action succeeds: a webhook that gets a 2xx reply, or a
 # command that exits 0. Each case runs collect twice on the same database.
-twice() { # WEBHOOK|- COMMAND|- -> sets $first and $second (stderr of each run)
+twice() { # WEBHOOK|- COMMAND|- [LAUNCHER] -> sets $first and $second (stderr of each run)
     rm -f "$work/metrics.db"
     {
         printf '[collect]\ndb = "%s"\n' "$work/metrics.db"
@@ -326,8 +326,8 @@ twice() { # WEBHOOK|- COMMAND|- -> sets $first and $second (stderr of each run)
         [ "$2" = - ] || printf 'command = "%s"\n' "$2"
     } >"$work/config.toml"
 
-    first=$(timeout 30 "$BIN" collect --config "$work/config.toml" 2>&1 >/dev/null)
-    second=$(timeout 30 "$BIN" collect --config "$work/config.toml" 2>&1 >/dev/null)
+    first=$(timeout 30 "${3:-env}" "$BIN" collect --config "$work/config.toml" 2>&1 >/dev/null)
+    second=$(timeout 30 "${3:-env}" "$BIN" collect --config "$work/config.toml" 2>&1 >/dev/null)
 }
 
 twice "http://127.0.0.1:$TCP_PORT/hook" -
@@ -340,6 +340,11 @@ twice - /bin/false
 check_has "a failing command fires again on the next run" "$second" "firing 'cool'"
 twice "http://127.0.0.1:$FAIL_PORT/hook" /bin/true
 check_lacks "one successful action is enough to count it as firing" "$second" "firing 'cool'"
+cc -o "$work/ignore-sigchld" tests/ignore-sigchld.c
+twice - /bin/true "$work/ignore-sigchld"
+check_has "a command that exits 0 under a launcher that ignores SIGCHLD fires" "$first" \
+    "firing 'cool'"
+check_lacks "and does not fire again on the next run" "$second" "firing 'cool'"
 
 fire "http://127.0.0.1:$TCP_PORT/hook" 0 cool web-01
 check_has "the json format names the host" "$got" '"hostname":"web-01"'

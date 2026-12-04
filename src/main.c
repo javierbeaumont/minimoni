@@ -264,6 +264,10 @@ static int run_serve(const char *config_path)
 
 int main(int argc, char **argv)
 {
+    /* Ignored SIGCHLD survives exec: the kernel would reap the alert commands before they could be
+     * waited for. */
+    signal(SIGCHLD, SIG_DFL);
+
     if (argc < 2) {
         usage(argv[0]);
         return 1;
@@ -281,22 +285,28 @@ int main(int argc, char **argv)
 
     if (strcmp(argv[1], "collect") == 0) {
         const char *cfg_path;
+
         if (parse_config_flag(argc, argv, &cfg_path) != 0)
             return 1;
+
         return run_collect(cfg_path);
     }
 
     if (strcmp(argv[1], "serve") == 0) {
         const char *cfg_path;
+
         if (parse_config_flag(argc, argv, &cfg_path) != 0)
             return 1;
+
         struct sigaction sa;
+
         memset(&sa, 0, sizeof(sa));
         sa.sa_handler = handle_signal;
         sigemptyset(&sa.sa_mask);
         sigaction(SIGTERM, &sa, NULL);
         sigaction(SIGINT, &sa, NULL);
         signal(SIGHUP, SIG_IGN);
+
         return run_serve(cfg_path);
     }
 
@@ -312,6 +322,7 @@ int main(int argc, char **argv)
                 arg_error(argv[0], "'db info' requires <db_path>");
                 return 1;
             }
+
             return db_cmd_info(argv[3]);
         }
 
@@ -320,6 +331,7 @@ int main(int argc, char **argv)
                 arg_error(argv[0], "'db exec' requires <db_path> <SQL> [VALUE]");
                 return 1;
             }
+
             return db_cmd_exec(argv[3], argv[4], argc == 6 ? argv[5] : NULL);
         }
 

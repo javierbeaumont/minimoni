@@ -287,12 +287,12 @@ static time_t mono_seconds(void)
 
 static int in_time(const conn_t *c) { return mono_seconds() < c->deadline; }
 
-/* send with MSG_NOSIGNAL, not write: a write after the peer's reset raises SIGPIPE, which kills
- * collect. Not SIG_IGN: exec passes it on to alert commands. */
+/* MSG_NOSIGNAL: a write after the peer's reset raises SIGPIPE, which kills collect. */
 static void write_all(const conn_t *c, const char *buf, size_t len)
 {
     while (len > 0 && in_time(c)) {
         ssize_t n = send(c->fd, buf, len, MSG_NOSIGNAL);
+
         if (n <= 0)
             break;
 
@@ -1012,13 +1012,19 @@ static int run_command(const alert_cfg_t *alert, const char *status, double valu
 
     /* alert->command is a static value from the operator's config; the alert's data reaches it
      * only through the MINIMONI_ALERT_* env vars above. A process group of its own lets the time
-     * limit kill what the command started too. */
+     * limit kill what the command started too. SIGHUP and SIGPIPE start at their default even where
+     * minimoni ignores them: a shell cannot undo an ignore it starts with. */
     char *const       argv[] = {"sh", "-c", (char *)alert->command, NULL};
     posix_spawnattr_t attr;
+    sigset_t          defaults;
     pid_t             pid = 0;
 
+    sigemptyset(&defaults);
+    sigaddset(&defaults, SIGHUP);
+    sigaddset(&defaults, SIGPIPE);
     posix_spawnattr_init(&attr);
-    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+    posix_spawnattr_setsigdefault(&attr, &defaults);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF);
     int err = posix_spawn(&pid, "/bin/sh", NULL, &attr, argv, environ);
     posix_spawnattr_destroy(&attr);
 
@@ -1057,12 +1063,25 @@ static int run_command(const alert_cfg_t *alert, const char *status, double valu
         return 0;
     }
 
-    int ret = done == pid ? wait_status : -1;
+    if (done != pid) {
+        fprintf(stderr, "alerts: command '%s' could not be waited for: %s\n", alert->command,
+                strerror(errno));
+        return 0;
+    }
 
-    if (ret != 0)
-        fprintf(stderr, "alerts: command '%s' exited %d\n", alert->command, ret);
+    if (WIFSIGNALED(wait_status)) {
+        fprintf(stderr, "alerts: command '%s' killed by signal %d\n", alert->command,
+                WTERMSIG(wait_status));
+        return 0;
+    }
 
-    return ret == 0;
+    if (WEXITSTATUS(wait_status) != 0) {
+        fprintf(stderr, "alerts: command '%s' exited %d\n", alert->command,
+                WEXITSTATUS(wait_status));
+        return 0;
+    }
+
+    return 1;
 }
 
 /* What an alert does on this check, from whether its condition holds, whether it is firing, and

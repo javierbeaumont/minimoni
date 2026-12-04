@@ -21,7 +21,7 @@
 # End-to-end tests for minimoni-migrate. Treats the binary as a black box: builds test databases via
 # the sqlite3 CLI, runs minimoni-migrate, verifies observable post-state.
 #
-# Requirements: sqlite3 CLI in PATH, ./minimoni and ./minimoni-migrate built.
+# Requirements: cc and the sqlite3 CLI in PATH, ./minimoni and ./minimoni-migrate built.
 # Run with: make test-e2e
 #
 # Scope: only what needs both built binaries working together; a case a seam or an in-process engine
@@ -35,6 +35,10 @@ LATEST=2 # the schema version a migration ends at
 
 if ! [ -x "$MIN" ] || ! [ -x "$MIG" ]; then
     echo "  $MIN and $MIG must be built first (run: make)" >&2
+    exit 2
+fi
+if ! command -v cc >/dev/null 2>&1; then
+    echo "  cc not found in PATH; install it to run migrate tests" >&2
     exit 2
 fi
 if ! command -v sqlite3 >/dev/null 2>&1; then
@@ -212,6 +216,21 @@ t_v02_migrates() {
         report "a v0.2 database migrates" ok
     else
         report "a v0.2 database migrates" "exit=$rc user_version=$uv rows=$got"
+    fi
+}
+
+t_v02_migrates_under_a_launcher_that_ignores_sigchld() {
+    db=$TMP/v02-sigchld.db
+    make_v02_db "$db"
+    cc -o "$TMP/ignore-sigchld" tests/ignore-sigchld.c
+
+    "$TMP/ignore-sigchld" "$MIG" --use "$MIN" "$db" >/dev/null 2>&1 && rc=0 || rc=$?
+    uv=$(sqlite3 "$db" 'PRAGMA user_version')
+
+    if [ "$rc" = 0 ] && [ "$uv" = "$LATEST" ]; then
+        report "migrates under a launcher that ignores SIGCHLD" ok
+    else
+        report "migrates under a launcher that ignores SIGCHLD" "exit=$rc user_version=$uv"
     fi
 }
 
@@ -863,6 +882,7 @@ t_remigrate_is_noop() {
 
 t_basic_v01_to_v1
 t_v02_migrates
+t_v02_migrates_under_a_launcher_that_ignores_sigchld
 t_v02_alert_log_rows_arrive_resolved
 t_schema_after_migration
 t_migrated_matches_a_new_database

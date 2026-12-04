@@ -29,6 +29,7 @@
 
 #include <errno.h>
 #include <libgen.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -320,6 +321,10 @@ static int do_migrate(const char *minimoni_exec, const char *db_path, int do_bac
 
 int main(int argc, char **argv)
 {
+    /* Ignored SIGCHLD survives exec: the kernel would reap each `minimoni db exec` before it could
+     * be waited for. */
+    signal(SIGCHLD, SIG_DFL);
+
     int         do_backup = 1;
     int         dry_run = 0;
     int         force = 0;
@@ -331,46 +336,58 @@ int main(int argc, char **argv)
             usage(argv[0]);
             return 0;
         }
+
         if (strcmp(argv[i], "--version") == 0) {
             printf("minimoni-migrate %s\n", MINIMONI_VERSION);
             return 0;
         }
+
         if (strcmp(argv[i], "--no-backup") == 0) {
             do_backup = 0;
             continue;
         }
+
         if (strcmp(argv[i], "--dry-run") == 0) {
             dry_run = 1;
             continue;
         }
+
         if (strcmp(argv[i], "--force") == 0) {
             force = 1;
             continue;
         }
+
         if (strcmp(argv[i], "--use") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "migrate: --use requires PATH\n");
                 return 1;
             }
+
             cli_use = argv[++i];
             continue;
         }
+
         if (argv[i][0] == '-') {
             fprintf(stderr, "migrate: unknown flag '%s'\n", argv[i]);
             usage(argv[0]);
+
             return 1;
         }
+
         if (db_path) {
             fprintf(stderr, "migrate: unexpected argument '%s'\n", argv[i]);
             usage(argv[0]);
+
             return 1;
         }
+
         db_path = argv[i];
     }
 
     if (!db_path) {
         fprintf(stderr, "migrate: <db_path> required\n");
         usage(argv[0]);
+
         return 1;
     }
 
