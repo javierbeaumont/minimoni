@@ -323,10 +323,63 @@ static int config_warn_unknown(toml_datum_t root)
     return unknown;
 }
 
+/* 1 if `s` is valid UTF-8. The byte ranges are those of The Unicode Standard, Table 3-7, which
+ * leave out overlong forms, surrogates and code points past U+10FFFF. */
+static int is_utf8(const char *s)
+{
+    const unsigned char *cursor = (const unsigned char *)s;
+
+    while (*cursor) {
+        int           continuations;
+        unsigned char second_min = 0x80;
+        unsigned char second_max = 0xbf;
+
+        if (*cursor < 0x80) {
+            cursor++;
+            continue;
+        }
+
+        if (*cursor >= 0xc2 && *cursor <= 0xdf) {
+            continuations = 1;
+        } else if (*cursor >= 0xe0 && *cursor <= 0xef) {
+            continuations = 2;
+            second_min = *cursor == 0xe0 ? 0xa0 : 0x80;
+            second_max = *cursor == 0xed ? 0x9f : 0xbf;
+        } else if (*cursor >= 0xf0 && *cursor <= 0xf4) {
+            continuations = 3;
+            second_min = *cursor == 0xf0 ? 0x90 : 0x80;
+            second_max = *cursor == 0xf4 ? 0x8f : 0xbf;
+        } else {
+            return 0;
+        }
+
+        if (cursor[1] < second_min || cursor[1] > second_max)
+            return 0;
+
+        for (int i = 2; i <= continuations; i++)
+            if (cursor[i] < 0x80 || cursor[i] > 0xbf)
+                return 0;
+
+        cursor += continuations + 1;
+    }
+
+    return 1;
+}
+
+/* The hostname, or `minimoni` when there is none or it is not valid UTF-8: the kernel takes any
+ * bytes, which would reach the API and the alerts as they are. */
 static void default_title(char *title, size_t size)
 {
-    if (gethostname(title, size) != 0 || !title[0])
+    if (gethostname(title, size) != 0 || !title[0]) {
         snprintf(title, size, "%s", "minimoni");
+        return;
+    }
+
+    if (!is_utf8(title)) {
+        fprintf(stderr, "config: the hostname is not valid UTF-8, so the title is minimoni; set "
+                        "dashboard.title\n");
+        snprintf(title, size, "%s", "minimoni");
+    }
 }
 
 /* A string or a key that holds a NUL (TOML's \u0000) fails the load: read as a C string, it would
@@ -387,7 +440,7 @@ void config_defaults(config_t *cfg)
     snprintf(cfg->db_path, sizeof(cfg->db_path), "%s", "./metrics.db");
     snprintf(cfg->disk_path, sizeof(cfg->disk_path), "%s", "/");
     snprintf(cfg->temp_scale, sizeof(cfg->temp_scale), "%s", "celsius");
-    default_title(cfg->title, sizeof(cfg->title));
+    /* No title here: default_title would warn of a hostname the config may replace. */
     snprintf(cfg->theme, sizeof(cfg->theme), "%s", "auto");
     cfg->show_footer = 1;
     snprintf(cfg->memory_card_unit, sizeof(cfg->memory_card_unit), "%s", "%");
@@ -572,9 +625,10 @@ int config_load(config_t *cfg, const char *path)
 
     /* [dashboard] */
     v = toml_seek(root, "dashboard.title");
-    too_long |= str_copy(cfg->title, sizeof(cfg->title), v, "dashboard.title") != 0;
 
-    if (!cfg->title[0])
+    if (str_copy(cfg->title, sizeof(cfg->title), v, "dashboard.title") != 0)
+        too_long = 1;
+    else if (!cfg->title[0])
         default_title(cfg->title, sizeof(cfg->title));
 
     v = toml_seek(root, "dashboard.show_footer");
@@ -776,6 +830,8 @@ int config_open(config_t *cfg, const char *explicit_path)
 
     if (access("/etc/minimoni/config.toml", R_OK) == 0)
         return config_load(cfg, "/etc/minimoni/config.toml");
+
+    default_title(cfg->title, sizeof(cfg->title));
 
     return 0;
 }

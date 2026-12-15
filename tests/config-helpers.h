@@ -31,8 +31,8 @@
 
 static char g_tmpcfg_path[256];
 
-/* Write `toml` to a temp file, run config_load on it. Returns config_load's
- * return code. Leaves cfg in whatever state config_load left it. */
+/* Write `toml` to a temp file and return config_open's result on it, or -2 if the file cannot be
+ * created. */
 static int load_cfg(config_t *cfg, const char *toml)
 {
     snprintf(g_tmpcfg_path, sizeof(g_tmpcfg_path), "/tmp/minimoni-test-%d.toml", getpid());
@@ -42,13 +42,12 @@ static int load_cfg(config_t *cfg, const char *toml)
     fputs(toml, f);
     fclose(f);
 
-    config_defaults(cfg);
-    int rc = config_load(cfg, g_tmpcfg_path);
+    int rc = config_open(cfg, g_tmpcfg_path);
     unlink(g_tmpcfg_path);
     return rc;
 }
 
-/* load_cfg, also capturing what config_load wrote to stderr into `err`. */
+/* load_cfg, capturing its stderr into `err`. */
 static int load_cfg_err(config_t *cfg, const char *toml, char *err, size_t cap)
 {
     char path[64];

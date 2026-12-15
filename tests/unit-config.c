@@ -715,23 +715,125 @@ static int test_dashboard_title_empty_is_the_hostname(void)
 static int test_dashboard_title_when_gethostname_fails_is_minimoni(void)
 {
     config_t cfg;
+    char     err[512];
 
     fake_hostname_fails = 1;
-    int loaded = load_cfg(&cfg, "[dashboard]\n");
+    int loaded = load_cfg_err(&cfg, "[dashboard]\n", err, sizeof(err));
     fake_hostname_fails = 0;
 
-    return loaded == 0 && strcmp(cfg.title, "minimoni") == 0 ? 0 : 1;
+    return loaded == 0 && strcmp(cfg.title, "minimoni") == 0 && !err[0] ? 0 : 1;
 }
 
 static int test_dashboard_title_with_an_empty_hostname_is_minimoni(void)
 {
     config_t cfg;
+    char     err[512];
 
     fake_hostname = "";
-    int loaded = load_cfg(&cfg, "[dashboard]\n");
+    int loaded = load_cfg_err(&cfg, "[dashboard]\n", err, sizeof(err));
     fake_hostname = FAKE_HOSTNAME;
 
-    return loaded == 0 && strcmp(cfg.title, "minimoni") == 0 ? 0 : 1;
+    return loaded == 0 && strcmp(cfg.title, "minimoni") == 0 && !err[0] ? 0 : 1;
+}
+
+/* The kernel takes any bytes in a hostname. */
+static int test_dashboard_title_with_a_hostname_not_utf8_is_minimoni(void)
+{
+    static const char *const hostnames[] = {
+        /* Latin-1 */
+        "Z\xfcrich",
+        /* bytes that start nothing */
+        "\x80",
+        "\xff",
+        /* overlong */
+        "\xc1\xbf",
+        "\xe0\x9f\xbf",
+        "\xf0\x8f\xbf\xbf",
+        /* surrogates */
+        "\xed\xa0\x80",
+        "\xed\xbf\xbf",
+        /* past U+10FFFF */
+        "\xf4\x90\x80\x80",
+        "\xf5\x80\x80\x80",
+        /* cut at the end */
+        "\xc3",
+        "\xe2\x82",
+        "\xf0\x9f\x98",
+        /* cut by another byte */
+        "\xc3x",
+        "\xe2\x82x",
+        "\xc3\xc0",
+        "\xe2\x82\xc0",
+    };
+
+    for (size_t i = 0; i < sizeof(hostnames) / sizeof(hostnames[0]); i++) {
+        config_t cfg;
+        char     err[512];
+
+        fake_hostname = hostnames[i];
+        int loaded = load_cfg_err(&cfg, "[dashboard]\n", err, sizeof(err));
+        fake_hostname = FAKE_HOSTNAME;
+
+        if (loaded != 0 || strcmp(cfg.title, "minimoni") != 0 ||
+            strcmp(err, "config: the hostname is not valid UTF-8, so the title is minimoni; set "
+                        "dashboard.title\n") != 0)
+            return 1;
+    }
+
+    return 0;
+}
+
+/* The first and last character of each multi-byte row of The Unicode Standard's Table 3-7. */
+static int test_dashboard_title_with_a_hostname_in_utf8_is_the_hostname(void)
+{
+    static const char *const hostnames[] = {
+        "\xc2\x80",         "\xdf\xbf",         "\xe0\xa0\x80",     "\xe0\xbf\xbf",
+        "\xe1\x80\x80",     "\xec\xbf\xbf",     "\xed\x80\x80",     "\xed\x9f\xbf",
+        "\xee\x80\x80",     "\xef\xbf\xbf",     "\xf0\x90\x80\x80", "\xf0\xbf\xbf\xbf",
+        "\xf1\x80\x80\x80", "\xf3\xbf\xbf\xbf", "\xf4\x80\x80\x80", "\xf4\x8f\xbf\xbf",
+    };
+
+    for (size_t i = 0; i < sizeof(hostnames) / sizeof(hostnames[0]); i++) {
+        config_t cfg;
+        char     err[512];
+
+        fake_hostname = hostnames[i];
+        int loaded = load_cfg_err(&cfg, "[dashboard]\n", err, sizeof(err));
+        fake_hostname = FAKE_HOSTNAME;
+
+        if (loaded != 0 || strcmp(cfg.title, hostnames[i]) != 0 || err[0])
+            return 1;
+    }
+
+    return 0;
+}
+
+static int test_dashboard_title_set_ignores_a_hostname_not_utf8(void)
+{
+    config_t cfg;
+    char     err[512];
+
+    fake_hostname = "Z\xfcrich";
+    int loaded = load_cfg_err(&cfg, "[dashboard]\ntitle = \"Pi\"\n", err, sizeof(err));
+    fake_hostname = FAKE_HOSTNAME;
+
+    return loaded == 0 && strcmp(cfg.title, "Pi") == 0 && !err[0] ? 0 : 1;
+}
+
+static int test_dashboard_title_too_long_ignores_a_hostname_not_utf8(void)
+{
+    config_t cfg;
+    char     title[200], toml[256], err[512];
+    snprintf(toml, sizeof(toml), "[dashboard]\ntitle = \"%s\"\n", xs(title, 128));
+
+    fake_hostname = "Z\xfcrich";
+    int loaded = load_cfg_err(&cfg, toml, err, sizeof(err));
+    fake_hostname = FAKE_HOSTNAME;
+
+    return loaded == -1 &&
+                   strcmp(err, "config: dashboard.title is 128 bytes; the maximum is 127\n") == 0
+               ? 0
+               : 1;
 }
 
 static int test_dashboard_theme_invalid_defaults(void)
@@ -1158,6 +1260,22 @@ static int test_config_open_keeps_defaults_without_file(void)
     return cfg.interval_seconds == 60 && strcmp(cfg.title, FAKE_HOSTNAME) == 0 ? 0 : 1;
 }
 
+static int test_config_open_without_file_and_a_hostname_not_utf8_is_minimoni(void)
+{
+    config_t cfg;
+
+    if (chdir("/tmp") != 0)
+        return 1;
+
+    unlink("/tmp/config.toml");
+
+    fake_hostname = "Z\xfcrich";
+    int opened = config_open(&cfg, NULL);
+    fake_hostname = FAKE_HOSTNAME;
+
+    return opened == 0 && strcmp(cfg.title, "minimoni") == 0 ? 0 : 1;
+}
+
 /* --- Net link-speed fallback --- */
 
 static int test_net_max_speed_default(void)
@@ -1540,6 +1658,10 @@ static const test_t ALL_TESTS[] = {
     T(dashboard_title_empty_is_the_hostname),
     T(dashboard_title_when_gethostname_fails_is_minimoni),
     T(dashboard_title_with_an_empty_hostname_is_minimoni),
+    T(dashboard_title_with_a_hostname_not_utf8_is_minimoni),
+    T(dashboard_title_with_a_hostname_in_utf8_is_the_hostname),
+    T(dashboard_title_set_ignores_a_hostname_not_utf8),
+    T(dashboard_title_too_long_ignores_a_hostname_not_utf8),
     T(dashboard_theme_invalid_defaults),
     T(dashboard_refresh_invalid_defaults),
     T(dashboard_refresh_past_int_max_clamps),
@@ -1580,6 +1702,7 @@ static const test_t ALL_TESTS[] = {
     T(utf8_text_loads),
     T(byte_order_mark_is_skipped),
     T(config_open_keeps_defaults_without_file),
+    T(config_open_without_file_and_a_hostname_not_utf8_is_minimoni),
     /* net link-speed fallback */
     T(net_max_speed_default),
     T(net_max_speed_applied),

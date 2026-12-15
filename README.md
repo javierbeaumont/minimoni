@@ -471,7 +471,8 @@ order listed above.
 
 **`title`**: browser tab text, dashboard header, and the host named in webhook alerts (`json`'s
 `hostname` field, the `instance` label of `alertmanager` and `grafana`, the end of `text`'s line).
-If omitted or empty, it is the hostname from `gethostname()`, or `minimoni` when there is none.
+If omitted or empty, it is the hostname from `gethostname()`, or `minimoni` when there is none or,
+with a warning, when it is not valid UTF-8.
 Set it when several hosts share a hostname, such as `raspberrypi`, so their alerts tell them apart.
 
 **`theme`**: when set to `"light"` or `"dark"`, the theme is fixed and the toggle button is

@@ -115,17 +115,20 @@ typedef struct {
     alert_cfg_t alerts[MAX_ALERTS];
 } config_t;
 
-/* Fill cfg with built-in defaults. Always call before config_load or config_open. */
+/* Fill cfg with built-in defaults except the title, left empty for config_load or config_open to
+ * set. Always call before config_load. */
 void config_defaults(config_t *cfg);
 
-/* Load the TOML values at path into cfg, which must come straight from config_defaults().
- * Returns 0 on success, -1 if the file cannot be opened or parsed or a value is refused, such as
- * one too long for its field (each reason written to stderr). */
+/* Load the TOML values at path into cfg, which must come straight from config_defaults(). An
+ * unset or empty title becomes the hostname, or "minimoni" when there is none or, with a warning,
+ * when it is not valid UTF-8. Returns 0 on success, -1 if the file cannot be opened or parsed or a
+ * value is refused, such as one too long for its field (each reason written to stderr). */
 int config_load(config_t *cfg, const char *path);
 
 /* Apply config_defaults then find and load a config file. If explicit_path is non-NULL it is used
- * as-is. Otherwise tries "./config.toml", then "/etc/minimoni/config.toml", then silently keeps
- * defaults. Returns config_load's result for the file it finds, 0 when there is none. */
+ * as-is. Otherwise tries "./config.toml", then "/etc/minimoni/config.toml", then keeps the
+ * defaults, with the title config_load would set. Returns config_load's result for the file it
+ * finds, 0 when there is none. */
 [[nodiscard]] int config_open(config_t *cfg, const char *explicit_path);
 
 /* Membership test for the charts/cards visibility lists: 1 if `name` is

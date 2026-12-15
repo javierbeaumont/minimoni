@@ -31,7 +31,8 @@ const path = require('path');
 
 const DEFAULT_CONFIG = path.join(__dirname, '..', '..', 'config.example.toml');
 
-/* Defaults mirror config_defaults() in src/config.c. */
+/* Defaults mirror config_defaults() in src/config.c, and the title default_title() without its
+ * UTF-8 check: os.hostname() returns the hostname already decoded. */
 const CONFIG_DEFAULTS = {
   title: os.hostname() || 'minimoni',
   theme: 'auto',
