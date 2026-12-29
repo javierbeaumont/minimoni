@@ -33,10 +33,10 @@
  * signalled (use buffers sized for the expected query; preflight queries are small).
  *
  * Returns the child's exit status (0/1/2 per `minimoni db exec`), or:
- *   -1 fork failed
+ *   -1 pipe, fcntl, fork or waitpid failed
  *   -2 exec failed (binary not found, not executable, etc.)
  *   -3 child crashed (signal) */
 int migrate_exec(const char *minimoni_exec, const char *db_path, const char *sql, const char *value,
-                 char *out_buf, size_t out_size, char *err_buf, size_t err_size);
+                 char *stdout_text, size_t stdout_size, char *stderr_text, size_t stderr_size);
 
 #endif /* MINIMONI_MIGRATE_EXEC_H */

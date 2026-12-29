@@ -24,6 +24,7 @@
 #include "exec.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
 #include <string.h>
@@ -31,11 +32,20 @@
 #include <unistd.h>
 
 /* One captured stream: up to cap-1 bytes are kept, the rest is read and dropped. */
-typedef struct {
+typedef struct sink {
     char  *buf;
     size_t cap;
     size_t len;
 } sink_t;
+
+/* Closes the ends pipe() opened; the others still hold -1. */
+static void close_pipe(const int fds[2])
+{
+    for (int i = 0; i < 2; i++) {
+        if (fds[i] >= 0)
+            close(fds[i]);
+    }
+}
 
 /* One read into `s`. Returns 0 at end of stream or on an error, 1 otherwise. */
 static int sink_read(int fd, sink_t *s)
@@ -80,76 +90,90 @@ static void drain_both(int out_fd, sink_t *out, int err_fd, sink_t *err)
 }
 
 int migrate_exec(const char *minimoni_exec, const char *db_path, const char *sql, const char *value,
-                 char *out_buf, size_t out_size, char *err_buf, size_t err_size)
+                 char *stdout_text, size_t stdout_size, char *stderr_text, size_t stderr_size)
 {
-    if (out_size > 0)
-        out_buf[0] = '\0';
-    if (err_size > 0)
-        err_buf[0] = '\0';
+    if (stdout_size > 0)
+        stdout_text[0] = '\0';
+    if (stderr_size > 0)
+        stderr_text[0] = '\0';
 
-    int out_pipe[2], err_pipe[2];
-    if (pipe(out_pipe) != 0)
-        return -1;
+    /* A successful exec closes exec_pipe's write end; a failed one writes its errno there. */
+    int stdout_pipe[2] = {-1, -1};
+    int stderr_pipe[2] = {-1, -1};
+    int exec_pipe[2] = {-1, -1};
 
-    if (pipe(err_pipe) != 0) {
-        close(out_pipe[0]);
-        close(out_pipe[1]);
+    if (pipe(stdout_pipe) != 0 || pipe(stderr_pipe) != 0 || pipe(exec_pipe) != 0 ||
+        fcntl(exec_pipe[1], F_SETFD, FD_CLOEXEC) != 0) {
+        close_pipe(stdout_pipe);
+        close_pipe(stderr_pipe);
+        close_pipe(exec_pipe);
+
         return -1;
     }
 
     pid_t pid = fork();
 
     if (pid < 0) {
-        close(out_pipe[0]);
-        close(out_pipe[1]);
-        close(err_pipe[0]);
-        close(err_pipe[1]);
+        close_pipe(stdout_pipe);
+        close_pipe(stderr_pipe);
+        close_pipe(exec_pipe);
+
         return -1;
     }
 
     if (pid == 0) {
-        dup2(out_pipe[1], STDOUT_FILENO);
-        dup2(err_pipe[1], STDERR_FILENO);
-        close(out_pipe[0]);
-        close(out_pipe[1]);
-        close(err_pipe[0]);
-        close(err_pipe[1]);
+        dup2(stdout_pipe[1], STDOUT_FILENO);
+        dup2(stderr_pipe[1], STDERR_FILENO);
+        close_pipe(stdout_pipe);
+        close_pipe(stderr_pipe);
+        close(exec_pipe[0]);
 
         char *argv[7];
-        int   i = 0;
-        argv[i++] = (char *)minimoni_exec;
-        argv[i++] = (char *)"db";
-        argv[i++] = (char *)"exec";
-        argv[i++] = (char *)db_path;
-        argv[i++] = (char *)sql;
+        int   argc = 0;
+        argv[argc++] = (char *)minimoni_exec;
+        argv[argc++] = (char *)"db";
+        argv[argc++] = (char *)"exec";
+        argv[argc++] = (char *)db_path;
+        argv[argc++] = (char *)sql;
         if (value)
-            argv[i++] = (char *)value;
-        argv[i] = NULL;
+            argv[argc++] = (char *)value;
+        argv[argc] = NULL;
 
         execvp(minimoni_exec, argv);
+
+        int     exec_errno = errno;
+        ssize_t written = write(exec_pipe[1], &exec_errno, sizeof(exec_errno));
+        (void)written;
+
         _exit(127);
     }
 
-    close(out_pipe[1]);
-    close(err_pipe[1]);
+    close(stdout_pipe[1]);
+    close(stderr_pipe[1]);
+    close(exec_pipe[1]);
 
-    sink_t out = {out_buf, out_size, 0};
-    sink_t err = {err_buf, err_size, 0};
-    drain_both(out_pipe[0], &out, err_pipe[0], &err);
-    close(out_pipe[0]);
-    close(err_pipe[0]);
+    struct sink stdout_sink = {stdout_text, stdout_size, 0};
+    struct sink stderr_sink = {stderr_text, stderr_size, 0};
+    drain_both(stdout_pipe[0], &stdout_sink, stderr_pipe[0], &stderr_sink);
 
-    int status = 0;
-    if (waitpid(pid, &status, 0) < 0)
+    int     exec_errno = 0;
+    ssize_t errno_len = read(exec_pipe[0], &exec_errno, sizeof(exec_errno));
+
+    close(stdout_pipe[0]);
+    close(stderr_pipe[0]);
+    close(exec_pipe[0]);
+
+    int   status = 0;
+    pid_t waited_pid = waitpid(pid, &status, 0);
+
+    if (errno_len == (ssize_t)sizeof(exec_errno))
+        return -2;
+
+    if (waited_pid < 0)
         return -1;
 
     if (!WIFEXITED(status))
         return -3;
 
-    int rc = WEXITSTATUS(status);
-
-    if (rc == 127)
-        return -2;
-
-    return rc;
+    return WEXITSTATUS(status);
 }

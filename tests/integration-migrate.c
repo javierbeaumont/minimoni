@@ -20,12 +20,16 @@
  */
 
 /* Integration tests for src/migrate/exec.c with a real child process standing in for minimoni:
- * what migrate_exec does with the two pipes it reads. Run with: make test-integration. */
+ * what migrate_exec does with the pipes it opens, and how it tells a failed exec from a program
+ * that ran. */
 
 #define _POSIX_C_SOURCE 200809L
 
+#include <fcntl.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -46,6 +50,19 @@ static int write_child(const char *body)
     fclose(f);
 
     return chmod(g_child, 0700);
+}
+
+/* This process's open descriptors below 64, as a bit set. */
+static uint64_t open_fds(void)
+{
+    uint64_t fds = 0;
+
+    for (int fd = 0; fd < 64; fd++) {
+        if (fcntl(fd, F_GETFD) >= 0)
+            fds |= UINT64_C(1) << fd;
+    }
+
+    return fds;
 }
 
 /* A hang ends the run with a reason. */
@@ -74,10 +91,73 @@ static int test_reads_both_pipes_at_once(void)
                : 1;
 }
 
+/* The program holds only this process's descriptors and the lowest free one, which ls opens to list
+ * them. */
+static int test_leaks_no_pipe_end_to_the_program(void)
+{
+    if (write_child("exec ls /proc/self/fd") != 0)
+        return 1;
+
+    char     stdout_text[4096];
+    char     stderr_text[256];
+    uint64_t want = open_fds();
+    want |= want + 1;
+    alarm(20);
+    int result = migrate_exec(g_child, "db", "SELECT 1", NULL, stdout_text, sizeof(stdout_text),
+                              stderr_text, sizeof(stderr_text));
+    alarm(0);
+
+    uint64_t seen = 0;
+    for (char *line = strtok(stdout_text, "\n"); line; line = strtok(NULL, "\n")) {
+        char *end;
+        long  fd = strtol(line, &end, 10);
+
+        if (*end || fd < 0)
+            return 1;
+
+        if (fd < 64)
+            seen |= UINT64_C(1) << fd;
+    }
+
+    return result == 0 && seen == want ? 0 : 1;
+}
+
+/* A child that outlived its failed exec would print the rest of this suite into stdout_text. */
+static int test_returns_minus_2_when_exec_fails(void)
+{
+    char stdout_text[64];
+    char stderr_text[256];
+    alarm(20);
+    int result = migrate_exec("/nonexistent/minimoni", "db", "SELECT 1", NULL, stdout_text,
+                              sizeof(stdout_text), stderr_text, sizeof(stderr_text));
+    alarm(0);
+
+    return result == -2 && stdout_text[0] == '\0' ? 0 : 1;
+}
+
+/* A shell exits 127 for a command it cannot find. */
+static int test_returns_127_from_a_program_that_ran(void)
+{
+    if (write_child("exit 127") != 0)
+        return 1;
+
+    char stdout_text[64];
+    char stderr_text[256];
+    alarm(20);
+    int result = migrate_exec(g_child, "db", "SELECT 1", NULL, stdout_text, sizeof(stdout_text),
+                              stderr_text, sizeof(stderr_text));
+    alarm(0);
+
+    return result == 127 ? 0 : 1;
+}
+
 /* --- Runner --- */
 
-static const test_t ALL_TESTS[] = {
+static const struct test ALL_TESTS[] = {
     T(reads_both_pipes_at_once),
+    T(leaks_no_pipe_end_to_the_program),
+    T(returns_minus_2_when_exec_fails),
+    T(returns_127_from_a_program_that_ran),
 };
 
 int main(void)
