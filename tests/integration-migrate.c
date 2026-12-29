@@ -81,14 +81,31 @@ static int test_reads_both_pipes_at_once(void)
     if (write_child("echo row\nhead -c 131072 /dev/zero | tr '\\000' x >&2\nexit 1") != 0)
         return 1;
 
-    char out[64], err[1024];
+    char stdout_text[64];
+    char stderr_text[STDERR_SIZE];
     alarm(20);
-    int rc = migrate_exec(g_child, "db", "SELECT 1", NULL, out, sizeof(out), err, sizeof(err));
+    int result = migrate_exec(g_child, "db", "SELECT 1", NULL, stdout_text, sizeof(stdout_text),
+                              stderr_text);
     alarm(0);
 
-    return rc == 1 && strcmp(out, "row\n") == 0 && strlen(err) == sizeof(err) - 1 && err[0] == 'x'
+    return result == 1 && strcmp(stdout_text, "row\n") == 0 &&
+                   strlen(stderr_text) == sizeof(stderr_text) - 1 && stderr_text[0] == 'x'
                ? 0
                : 1;
+}
+
+/* A child that fills the stdout pipe blocks until migrate_exec reads it. */
+static int test_reads_the_stdout_it_drops(void)
+{
+    if (write_child("head -c 131072 /dev/zero\nexit 1") != 0)
+        return 1;
+
+    char stderr_text[STDERR_SIZE];
+    alarm(20);
+    int result = migrate_exec(g_child, "db", "SELECT 1", NULL, NULL, 0, stderr_text);
+    alarm(0);
+
+    return result == 1 && stderr_text[0] == '\0' ? 0 : 1;
 }
 
 /* The program holds only this process's descriptors and the lowest free one, which ls opens to list
@@ -99,12 +116,12 @@ static int test_leaks_no_pipe_end_to_the_program(void)
         return 1;
 
     char     stdout_text[4096];
-    char     stderr_text[256];
+    char     stderr_text[STDERR_SIZE];
     uint64_t want = open_fds();
     want |= want + 1;
     alarm(20);
     int result = migrate_exec(g_child, "db", "SELECT 1", NULL, stdout_text, sizeof(stdout_text),
-                              stderr_text, sizeof(stderr_text));
+                              stderr_text);
     alarm(0);
 
     uint64_t seen = 0;
@@ -126,10 +143,10 @@ static int test_leaks_no_pipe_end_to_the_program(void)
 static int test_returns_minus_2_when_exec_fails(void)
 {
     char stdout_text[64];
-    char stderr_text[256];
+    char stderr_text[STDERR_SIZE];
     alarm(20);
     int result = migrate_exec("/nonexistent/minimoni", "db", "SELECT 1", NULL, stdout_text,
-                              sizeof(stdout_text), stderr_text, sizeof(stderr_text));
+                              sizeof(stdout_text), stderr_text);
     alarm(0);
 
     return result == -2 && stdout_text[0] == '\0' ? 0 : 1;
@@ -142,10 +159,10 @@ static int test_returns_127_from_a_program_that_ran(void)
         return 1;
 
     char stdout_text[64];
-    char stderr_text[256];
+    char stderr_text[STDERR_SIZE];
     alarm(20);
     int result = migrate_exec(g_child, "db", "SELECT 1", NULL, stdout_text, sizeof(stdout_text),
-                              stderr_text, sizeof(stderr_text));
+                              stderr_text);
     alarm(0);
 
     return result == 127 ? 0 : 1;
@@ -155,6 +172,7 @@ static int test_returns_127_from_a_program_that_ran(void)
 
 static const struct test ALL_TESTS[] = {
     T(reads_both_pipes_at_once),
+    T(reads_the_stdout_it_drops),
     T(leaks_no_pipe_end_to_the_program),
     T(returns_minus_2_when_exec_fails),
     T(returns_127_from_a_program_that_ran),

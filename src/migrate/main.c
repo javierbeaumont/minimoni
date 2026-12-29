@@ -216,16 +216,14 @@ static int do_migrate(const char *minimoni_exec, const char *db_path, int do_bac
         fprintf(stderr, "migrate: %sapplying v%d -> v%d\n", dry_run ? "dry-run, " : "",
                 migration->from_version, migration->to_version);
 
-        char stdout_text[256];
-        char stderr_text[1024];
-        int  result = migrate_exec(minimoni_exec, target, migration->script, NULL, stdout_text,
-                                   sizeof(stdout_text), stderr_text, sizeof(stderr_text));
+        char stderr_text[STDERR_SIZE];
+        int  result =
+            migrate_exec(minimoni_exec, target, migration->script, NULL, NULL, 0, stderr_text);
 
         if (result != 0) {
             fprintf(stderr, "migrate: v%d -> v%d failed (db exec rc=%d)\n", migration->from_version,
                     migration->to_version, result);
-            if (stderr_text[0])
-                fputs(stderr_text, stderr);
+            fputs(stderr_text, stderr);
 
             if (!dry_run && do_backup) {
                 fprintf(

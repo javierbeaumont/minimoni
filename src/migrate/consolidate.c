@@ -123,48 +123,49 @@ static int build_consolidate_sql(char *sql, size_t cap, long now)
 int migrate_consolidate_and_vacuum(const char *minimoni_exec, const char *db_path)
 {
     char *sql = malloc(CONSOLIDATE_SQL_SIZE);
+
     if (!sql) {
         fprintf(stderr, "migrate: out of memory allocating the consolidate SQL buffer\n");
         return 2;
     }
 
-    char out[256], err[1024];
+    char stderr_text[STDERR_SIZE];
 
-    /* One BEGIN/5-tier/COMMIT per pass; the cascade advances at most one tier per
-     * pass, so NUM_TIER_TRANSITIONS folds the deepest backlog and +3 covers straddles
-     * as cheap no-ops. db exec reports no row counts, so the count is fixed, not
-     * detected. Each pass takes its own cutoff instant, as it did when the statements
-     * read the clock themselves. */
+    /* The first pass folds the whole backlog; the others, only what has come due since. */
     fprintf(stderr, "migrate: consolidating tiers\n");
     for (size_t i = 0; i < NUM_TIER_TRANSITIONS + 3; i++) {
         if (build_consolidate_sql(sql, CONSOLIDATE_SQL_SIZE, (long)time(NULL)) != 0) {
             fprintf(stderr, "migrate: consolidate SQL does not fit in %d bytes\n",
                     CONSOLIDATE_SQL_SIZE);
             free(sql);
+
             return 2;
         }
-        int rc =
-            migrate_exec(minimoni_exec, db_path, sql, NULL, out, sizeof(out), err, sizeof(err));
-        if (rc != 0) {
-            fprintf(stderr, "migrate: consolidate failed (db exec rc=%d)\n", rc);
-            if (err[0])
-                fputs(err, stderr);
+
+        int result = migrate_exec(minimoni_exec, db_path, sql, NULL, NULL, 0, stderr_text);
+
+        if (result != 0) {
+            fprintf(stderr, "migrate: consolidate failed (db exec rc=%d)\n", result);
+            fputs(stderr_text, stderr);
             free(sql);
+
             return 2;
         }
     }
+
     free(sql);
 
-    /* VACUUM returns the pages freed by consolidation to the filesystem. It runs
-     * outside any transaction, so it is a separate db exec. */
+    /* VACUUM returns to the filesystem the pages the consolidation freed. It cannot run inside a
+     * transaction. */
     fprintf(stderr, "migrate: VACUUM\n");
-    int rc =
-        migrate_exec(minimoni_exec, db_path, "VACUUM", NULL, out, sizeof(out), err, sizeof(err));
-    if (rc != 0) {
-        fprintf(stderr, "migrate: VACUUM failed (db exec rc=%d)\n", rc);
-        if (err[0])
-            fputs(err, stderr);
+    int result = migrate_exec(minimoni_exec, db_path, "VACUUM", NULL, NULL, 0, stderr_text);
+
+    if (result != 0) {
+        fprintf(stderr, "migrate: VACUUM failed (db exec rc=%d)\n", result);
+        fputs(stderr_text, stderr);
+
         return 2;
     }
+
     return 0;
 }

@@ -27,19 +27,21 @@
 /* The longest <db_path> and --use PATH, in bytes: what minimoni takes for collect.db. */
 #define MAX_PATH_LEN 255
 
+/* Fits an error of `minimoni db exec` about the longest path. */
+#define STDERR_SIZE 512
+
 /* Invoke `<minimoni_exec> db exec <db_path> <sql> [value]` as a child process. SQL is passed as a
  * single argv element (no shell), so no quoting is needed. `value`, when not NULL, is what the
  * SQL's ?1 takes.
  *
- * stdout and stderr from the child are captured into the caller-supplied buffers. Buffers are
- * always NUL-terminated. If the child output exceeds the buffer it is truncated; truncation is not
- * signalled (use buffers sized for the expected query; preflight queries are small).
+ * The child's stdout and stderr are captured, NUL-terminated and silently cut to fit their buffers.
+ * With stdout_text NULL and stdout_size 0, stdout is dropped.
  *
  * Returns the child's exit status (0/1/2 per `minimoni db exec`), or:
  *   -1 pipe, fcntl, fork or waitpid failed
  *   -2 exec failed (binary not found, not executable, etc.)
  *   -3 child crashed (signal) */
 int migrate_exec(const char *minimoni_exec, const char *db_path, const char *sql, const char *value,
-                 char *stdout_text, size_t stdout_size, char *stderr_text, size_t stderr_size);
+                 char *stdout_text, size_t stdout_size, char stderr_text[STDERR_SIZE]);
 
 #endif /* MINIMONI_MIGRATE_EXEC_H */

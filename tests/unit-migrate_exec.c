@@ -45,6 +45,7 @@ static int         g_pipes_left; /* pipes made before one fails */
 static int         g_fds[6];     /* every descriptor fake_pipe made */
 static size_t      g_fd_count;
 static int         g_fcntl_fails;
+static const char *g_child_stdout;
 static const char *g_child_stderr; /* NULL: fork fails */
 static int         g_exec_errno;   /* 0: exec succeeds */
 static int         g_wait_status;  /* -1: waitpid fails */
@@ -94,7 +95,10 @@ static pid_t fake_fork(void)
         return -1;
     }
 
-    /* g_fds[3] and g_fds[5] are the write ends of migrate_exec's stderr_pipe and exec_pipe. */
+    /* The write ends of migrate_exec's stdout_pipe, stderr_pipe and exec_pipe, in that order. */
+    if (write(g_fds[1], g_child_stdout, strlen(g_child_stdout)) < 0)
+        return -1;
+
     if (write(g_fds[3], g_child_stderr, strlen(g_child_stderr)) < 0)
         return -1;
 
@@ -133,6 +137,7 @@ static void fresh(void)
     g_pipes_left = 3;
     g_fd_count = 0;
     g_fcntl_fails = 0;
+    g_child_stdout = "";
     g_child_stderr = "";
     g_exec_errno = 0;
     g_wait_status = 0;
@@ -152,10 +157,10 @@ static void hung(int signal_number)
 static int ends_with(int want_result, const char *want_stderr)
 {
     char stdout_text[64] = "stale";
-    char stderr_text[256] = "stale";
+    char stderr_text[STDERR_SIZE] = "stale";
     alarm(20);
     int result = migrate_exec("minimoni", "db", "SELECT 1", NULL, stdout_text, sizeof(stdout_text),
-                              stderr_text, sizeof(stderr_text));
+                              stderr_text);
     alarm(0);
 
     return result == want_result && stdout_text[0] == '\0' &&
@@ -237,6 +242,20 @@ static int test_returns_127_from_a_program_that_ran(void)
     return ends_with(127, "oops\n") ? 0 : 1;
 }
 
+static int test_cuts_a_long_stdout(void)
+{
+    char stdout_text[8];
+    char stderr_text[STDERR_SIZE];
+    fresh();
+    g_child_stdout = "123456789";
+    alarm(20);
+    int result = migrate_exec("minimoni", "db", "SELECT 1", NULL, stdout_text, sizeof(stdout_text),
+                              stderr_text);
+    alarm(0);
+
+    return result == 0 && strcmp(stdout_text, "1234567") == 0 && all_closed() ? 0 : 1;
+}
+
 static int test_fails_when_waitpid_fails(void)
 {
     fresh();
@@ -265,6 +284,7 @@ static const struct test ALL_TESTS[] = {
     T(returns_minus_2_when_exec_fails),
     T(returns_minus_2_when_exec_and_waitpid_fail),
     T(returns_127_from_a_program_that_ran),
+    T(cuts_a_long_stdout),
     T(fails_when_waitpid_fails),
     T(returns_minus_3_when_a_signal_kills_the_child),
 };

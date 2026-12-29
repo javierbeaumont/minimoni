@@ -38,33 +38,35 @@ static void chomp(char *s)
         s[n - 1] = '\0';
 }
 
-/* Run a single read-only query via `minimoni db exec` and copy the result
- * into `out`. Returns the exit code from migrate_exec (0 on SQL success).
- * On non-zero, the corresponding stderr is forwarded to our stderr so the
- * user sees the SQLite error verbatim. */
-static int read_scalar(const char *minimoni_exec, const char *db_path, const char *sql, char *out,
-                       size_t out_size)
+/* Run a query via `minimoni db exec`, with its output in `stdout_text`. Returns what migrate_exec
+ * does, with the reason reported when that is not 0. */
+static int read_scalar(const char *minimoni_exec, const char *db_path, const char *sql,
+                       char *stdout_text, size_t stdout_size)
 {
-    char err[512];
-    int  rc = migrate_exec(minimoni_exec, db_path, sql, NULL, out, out_size, err, sizeof(err));
-    if (rc == 0) {
-        chomp(out);
+    char stderr_text[STDERR_SIZE];
+    int  result =
+        migrate_exec(minimoni_exec, db_path, sql, NULL, stdout_text, stdout_size, stderr_text);
+
+    if (result == 0) {
+        chomp(stdout_text);
         return 0;
     }
-    if (rc < 0) {
+
+    if (result < 0) {
         fprintf(stderr, "migrate: failed to invoke '%s': ", minimoni_exec);
-        if (rc == -1)
+        if (result == -1)
             fprintf(stderr, "fork failed\n");
-        else if (rc == -2)
+        else if (result == -2)
             fprintf(stderr, "exec failed (binary not found or not executable)\n");
         else
             fprintf(stderr, "child terminated abnormally\n");
-        return rc;
+
+        return result;
     }
-    /* rc > 0: minimoni db exec exit code 1 (SQL error) or 2 (open error) */
-    if (err[0])
-        fputs(err, stderr);
-    return rc;
+
+    fputs(stderr_text, stderr);
+
+    return result;
 }
 
 int migrate_preflight(const char *minimoni_exec, const char *db_path, int *out_version)

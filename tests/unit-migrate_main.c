@@ -105,15 +105,15 @@ int migrate_consolidate_and_vacuum(const char *minimoni_exec, const char *db_pat
 }
 
 int migrate_exec(const char *minimoni_exec, const char *db_path, const char *sql, const char *value,
-                 char *stdout_text, size_t stdout_size, char *stderr_text, size_t stderr_size)
+                 char *stdout_text, size_t stdout_size, char stderr_text[STDERR_SIZE])
 {
     (void)value;
     record(minimoni_exec, sql, db_path);
 
     if (stdout_size > 0)
         stdout_text[0] = '\0';
-    if (stderr_size > 0)
-        stderr_text[0] = '\0';
+
+    stderr_text[0] = '\0';
 
     return 0;
 }

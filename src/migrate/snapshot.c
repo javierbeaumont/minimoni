@@ -80,16 +80,14 @@ int migrate_snapshot(const char *minimoni_exec, const char *src_path, const char
 
     close(fd);
 
-    char stdout_text[64];
-    char stderr_text[1024];
-    int  result = migrate_exec(minimoni_exec, src_path, "VACUUM INTO ?1", partial, stdout_text,
-                               sizeof(stdout_text), stderr_text, sizeof(stderr_text));
+    char stderr_text[STDERR_SIZE];
+    int  result =
+        migrate_exec(minimoni_exec, src_path, "VACUUM INTO ?1", partial, NULL, 0, stderr_text);
 
     if (result != 0) {
         fprintf(stderr, "migrate: copying '%s' to '%s' failed (db exec rc=%d)\n", src_path, partial,
                 result);
-        if (stderr_text[0])
-            fputs(stderr_text, stderr);
+        fputs(stderr_text, stderr);
         unlink(partial);
 
         return 1;

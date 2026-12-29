@@ -19,8 +19,8 @@
  * along with minimoni. If not, see <https://www.gnu.org/licenses/>.
  */
 
-/* Unit tests for minimoni-migrate with migrate_exec() faked: migrations.c, preflight.c's
- * integrity check and snapshot.c's file handling around the copy.
+/* Unit tests for minimoni-migrate with migrate_exec() faked: consolidate.c's failures,
+ * migrations.c, preflight.c's integrity check and snapshot.c's file handling around the copy.
  *
  * #includes them to reach migrations.c's static data. */
 
@@ -35,6 +35,7 @@
 
 #include "runner.h"
 
+#include "../src/migrate/consolidate.c"
 #include "../src/migrate/migrations.c"
 #include "../src/migrate/preflight.c"
 #include "../src/migrate/snapshot.c"
@@ -47,15 +48,16 @@ struct answer {
     int         result;
 };
 
-/* The fake migrate_exec records its last call. It gives back the output and result g_answers has
- * for the query or, without one, g_exec_stdout and g_exec_result. On success it writes COPY into
- * the file `value` names, as VACUUM INTO would. */
+/* The fake migrate_exec records its last call. It gives back g_exec_stderr, and the output and
+ * result g_answers has for the query or, without one, g_exec_stdout and g_exec_result. On success
+ * it writes COPY into the file `value` names, as VACUUM INTO would. */
 #define COPY "a copy\n"
 
 static const struct answer *g_answers; /* NULL, or ends at an entry with no query */
 
 static int         g_exec_result;
 static const char *g_exec_stdout;
+static const char *g_exec_stderr;
 static char        g_exec_sql[64];
 static char        g_exec_value[COPY_PATH_SIZE];
 static int         g_exec_saw_empty_private; /* that file existed, empty and 0600, when called */
@@ -72,7 +74,7 @@ static void write_text(const char *path, const char *text)
 }
 
 int migrate_exec(const char *minimoni_exec, const char *db_path, const char *sql, const char *value,
-                 char *stdout_text, size_t stdout_size, char *stderr_text, size_t stderr_size)
+                 char *stdout_text, size_t stdout_size, char stderr_text[STDERR_SIZE])
 {
     (void)minimoni_exec;
     (void)db_path;
@@ -89,9 +91,7 @@ int migrate_exec(const char *minimoni_exec, const char *db_path, const char *sql
     if (stdout_size > 0)
         snprintf(stdout_text, stdout_size, "%s", output ? output : "");
 
-    if (stderr_size > 0)
-        stderr_text[0] = '\0';
-
+    snprintf(stderr_text, STDERR_SIZE, "%s", g_exec_stderr ? g_exec_stderr : "");
     snprintf(g_exec_sql, sizeof(g_exec_sql), "%s", sql);
     snprintf(g_exec_value, sizeof(g_exec_value), "%s", value ? value : "");
 
@@ -120,6 +120,7 @@ static void fresh(void)
     g_answers = NULL;
     g_exec_result = 0;
     g_exec_stdout = NULL;
+    g_exec_stderr = NULL;
     g_exec_sql[0] = '\0';
     g_exec_value[0] = '\0';
     g_exec_saw_empty_private = 0;
@@ -200,6 +201,49 @@ static int private_file(const char *path)
     return lstat(path, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600;
 }
 
+/* --- Tests: consolidate.c --- */
+
+/* The compaction fails with `want` on stderr, and the last SQL it ran starts with `last_sql`. */
+static int compaction_fails(const char *last_sql, const char *want)
+{
+    g_exec_stderr = "db exec: disk full\n";
+
+    capture();
+    int         result = migrate_consolidate_and_vacuum("minimoni", "metrics.db");
+    const char *said = captured();
+    int         ok = result == 2 && strcmp(said, want) == 0 &&
+                     strncmp(g_exec_sql, last_sql, strlen(last_sql)) == 0;
+    drop();
+
+    return ok;
+}
+
+static int test_compaction_stops_at_a_failed_consolidation(void)
+{
+    fresh();
+    g_exec_result = 1;
+
+    return compaction_fails("BEGIN IMMEDIATE;", "migrate: consolidating tiers\n"
+                                                "migrate: consolidate failed (db exec rc=1)\n"
+                                                "db exec: disk full\n")
+               ? 0
+               : 1;
+}
+
+static int test_compaction_reports_a_failed_vacuum(void)
+{
+    static const struct answer ANSWERS[] = {{"VACUUM", NULL, 1}, {NULL, NULL, 0}};
+    fresh();
+    g_answers = ANSWERS;
+
+    return compaction_fails("VACUUM", "migrate: consolidating tiers\n"
+                                      "migrate: VACUUM\n"
+                                      "migrate: VACUUM failed (db exec rc=1)\n"
+                                      "db exec: disk full\n")
+               ? 0
+               : 1;
+}
+
 /* --- Tests: migrations.c ------------------------------------------------ */
 
 /* The latest migration target is whatever the last entry of the registry lists. */
@@ -264,15 +308,44 @@ static int test_v1_fingerprint_refuses_an_extra_column(void)
     fresh();
     const char *end = "uptime_seconds:REAL:0\n";
     char        schema[1024];
+    char        want[4096];
     snprintf(schema, sizeof(schema), "%.*suptime_seconds:REAL:0,my_extra_col:TEXT:0\n",
              (int)(strstr(V1_SCHEMA_FINGERPRINT, end) - V1_SCHEMA_FINGERPRINT),
              V1_SCHEMA_FINGERPRINT);
+    snprintf(
+        want, sizeof(want),
+        "migrate: v1 schema fingerprint mismatch: this database is not structurally a canonical minimoni v0.2 schema, refusing.\n"
+        "Review the divergence; re-run with --force to migrate anyway (a backup is always taken).\n"
+        "--- expected ---\n%s"
+        "--- got ---\n%s",
+        V1_SCHEMA_FINGERPRINT, schema);
     g_exec_stdout = schema;
 
-    int result = migrations_find(1)->verify_source("minimoni", "metrics.db");
+    capture();
+    int         result = migrations_find(1)->verify_source("minimoni", "metrics.db");
+    const char *said = captured();
+    int         ok = result == 1 && strcmp(said, want) == 0;
     drop();
 
-    return result == 1 ? 0 : 1;
+    return ok ? 0 : 1;
+}
+
+static int test_v1_fingerprint_says_a_long_schema_may_be_cut(void)
+{
+    fresh();
+    char schema[1100];
+    memset(schema, 'x', sizeof(schema) - 1);
+    schema[sizeof(schema) - 1] = '\0';
+    g_exec_stdout = schema;
+
+    capture();
+    int         result = migrations_find(1)->verify_source("minimoni", "metrics.db");
+    const char *said = captured();
+    int         ok =
+        result == 1 && strstr(said, "x\nmigrate: at most 1023 bytes of the schema are shown\n");
+    drop();
+
+    return ok ? 0 : 1;
 }
 
 static int test_v1_fingerprint_refuses_when_the_schema_cannot_be_read(void)
@@ -284,6 +357,28 @@ static int test_v1_fingerprint_refuses_when_the_schema_cannot_be_read(void)
     drop();
 
     return result == 1 ? 0 : 1;
+}
+
+/* The error is not cut, even with the longest path. */
+static int test_v1_fingerprint_reports_what_db_exec_said(void)
+{
+    fresh();
+    char reason[MAX_PATH_LEN + 64];
+    char want[512];
+    snprintf(reason, sizeof(reason), "db exec: cannot open '%0*d': unable to open database file\n",
+             MAX_PATH_LEN, 0);
+    snprintf(want, sizeof(want), "migrate: failed to read schema for fingerprint check: %s",
+             reason);
+    g_exec_result = 2;
+    g_exec_stderr = reason;
+
+    capture();
+    int         result = migrations_find(1)->verify_source("minimoni", "metrics.db");
+    const char *said = captured();
+    int         ok = result == 1 && strcmp(said, want) == 0;
+    drop();
+
+    return ok ? 0 : 1;
 }
 
 /* No migration starts from version 99 (unknown future version). */
@@ -505,13 +600,18 @@ static int test_snapshot_takes_the_longest_path(void)
 /* --- Runner ------------------------------------------------------------- */
 
 static const struct test ALL_TESTS[] = {
+    /* consolidate.c */
+    T(compaction_stops_at_a_failed_consolidation),
+    T(compaction_reports_a_failed_vacuum),
     /* migrations.c */
     T(migrations_latest_version),
     T(migrations_find_v0),
     T(migrations_find_v1),
     T(v1_fingerprint_accepts_a_v02_database),
     T(v1_fingerprint_refuses_an_extra_column),
+    T(v1_fingerprint_says_a_long_schema_may_be_cut),
     T(v1_fingerprint_refuses_when_the_schema_cannot_be_read),
+    T(v1_fingerprint_reports_what_db_exec_said),
     T(migrations_find_unknown),
     T(migrations_v0_script_bumps_user_version),
     /* preflight.c */
