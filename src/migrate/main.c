@@ -37,12 +37,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static void usage(const char *prog)
+static void usage(const char *program)
 {
     fprintf(stderr,
             "Usage:\n"
-            "  %s [--no-backup | --force] [--use PATH] <db_path>\n"
-            "  %s --dry-run [--use PATH] <db_path>\n"
+            "  %s [--dry-run] [--no-backup | --force] [--use PATH] <db_path>\n"
             "  %s --version\n"
             "  %s --help\n"
             "\n"
@@ -57,9 +56,12 @@ static void usage(const char *prog)
             "                have reviewed and know is safe to migrate. A backup\n"
             "                is mandatory, so this cannot be combined with\n"
             "                --no-backup.\n"
-            "  --no-backup   Skip snapshot before migrating (default: on).\n"
-            "  --use PATH    Path to the minimoni binary. Default: search in\n"
-            "                the same directory as this binary, then $PATH.\n"
+            "  --no-backup   Skip the backup made before migrating. A dry run never\n"
+            "                makes one.\n"
+            "  --use PATH    The minimoni to run: a path, or a name to look for on\n"
+            "                $PATH. Default: if you start this binary by a path,\n"
+            "                the one in the path's directory, if any; else, the\n"
+            "                one on $PATH.\n"
             "\n"
             "Exit status, without --dry-run:\n"
             "  0  migrated, or nothing to do (up to date, or no database)\n"
@@ -68,7 +70,7 @@ static void usage(const char *prog)
             "  2  a migration step failed and was rolled back, or the closing\n"
             "     compaction failed after the migration was saved\n"
             "  3  the backup could not be made; nothing changed\n",
-            prog, prog, prog, prog);
+            program, program, program);
 }
 
 /* snprintf that treats truncation as failure: the length written, or -1 unless it all fit. */
@@ -83,37 +85,31 @@ static void usage(const char *prog)
     return n >= 0 && (size_t)n < cap ? n : -1;
 }
 
-/* Resolve the path to the minimoni binary.
- *
- * Priority:
- *   1. --use PATH given on the command line
- *   2. <dirname of argv[0]>/minimoni: colocated install
- *   3. "minimoni": found via $PATH at exec time
- *
- * For (2), we stat() the candidate; if its path does not fit, or it does not exist or is not
- * executable, we fall through to (3). Returned pointer is either the user-provided `cli_value`, the
- * static buffer `colocated`, or the literal "minimoni". */
+/* The minimoni to run: `cli_value` (--use); else, when argv0 is a path, the executable in its
+ * directory, if any, written into `colocated`; else "minimoni", which execvp looks for on $PATH. */
 static const char *resolve_minimoni_exec(const char *argv0, const char *cli_value, char *colocated,
                                          size_t colocated_size)
 {
     if (cli_value)
         return cli_value;
 
-    /* dirname() may modify its argument and may return a pointer to a
-     * static buffer; copy argv0 first. */
+    /* A bare name does not say where the program is. */
+    if (!strchr(argv0, '/'))
+        return "minimoni";
+
+    /* dirname() may modify its argument. */
     char argv0_copy[1024];
     if (fit_printf(argv0_copy, sizeof(argv0_copy), "%s", argv0) < 0)
         return "minimoni";
 
-    char *dir = dirname(argv0_copy);
-    if (fit_printf(colocated, colocated_size, "%s/minimoni", dir) < 0)
+    if (fit_printf(colocated, colocated_size, "%s/minimoni", dirname(argv0_copy)) < 0)
         return "minimoni";
 
-    struct stat st;
-    if (stat(colocated, &st) == 0 && (st.st_mode & S_IXUSR))
+    struct stat info;
+    if (stat(colocated, &info) == 0 && S_ISREG(info.st_mode) && access(colocated, X_OK) == 0)
         return colocated;
 
-    return "minimoni"; /* let execvp find it on PATH */
+    return "minimoni";
 }
 
 /* Remove a temporary database file and its WAL/SHM sidecars, ignoring

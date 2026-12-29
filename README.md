@@ -217,10 +217,10 @@ the database of the systemd service, under `/var/lib/minimoni`, run it with `sud
 ## Upgrading
 
 minimoni versions the database schema (`PRAGMA user_version`). When you move to a release that
-changes it (v0.1 to v0.2 added tiered consolidation, v0.2 to v0.3 adds the swap metrics), the daemon
-refuses to start against the old database rather than corrupt it. Migrate it first with
-`minimoni-migrate`, published alongside `minimoni` on the [releases page][rel] (one build per
-architecture). Download the one matching your system:
+changes it (v0.2 added tiered consolidation, v0.3 the swap metrics), the daemon refuses to start
+against the old database rather than corrupt it. Migrate it first with `minimoni-migrate`, published
+alongside `minimoni` on the [releases page][rel] (one build per architecture). It runs `minimoni`,
+so both must come from the same release. Download the two matching your system to a new directory:
 
 ```sh
 ARCH=$(uname -m)
@@ -232,27 +232,44 @@ case $ARCH in
 esac
 
 BASE=https://github.com/javierbeaumont/minimoni/releases/latest/download
-curl -fsSL $BASE/minimoni-migrate-linux-$ARCH -o /usr/local/bin/minimoni-migrate
-chmod +x /usr/local/bin/minimoni-migrate
+cd "$(mktemp -d)"
+curl -fsSL $BASE/minimoni-linux-$ARCH -o minimoni &&
+  curl -fsSL $BASE/minimoni-migrate-linux-$ARCH -o minimoni-migrate &&
+  chmod +x minimoni minimoni-migrate
 ```
 
-Then stop the service, migrate, and start it again:
+Rehearse the migration there, with the service still running:
+
+```sh
+sudo ./minimoni-migrate --dry-run /var/lib/minimoni/metrics.db
+```
+
+Once it prints `status: migration-pending` or `status: up-to-date`, migrate the database and install
+both binaries with the service stopped:
 
 ```sh
 sudo systemctl stop minimoni
-sudo minimoni-migrate --dry-run /var/lib/minimoni/metrics.db   # rehearse, no changes
-sudo minimoni-migrate /var/lib/minimoni/metrics.db             # migrate (auto-backup)
+sudo ./minimoni-migrate /var/lib/minimoni/metrics.db &&
+  sudo install -m 755 minimoni minimoni-migrate /usr/local/bin/
 sudo systemctl start minimoni
 ```
 
-`minimoni-migrate` runs with `sudo` there because the systemd units keep the database where only
-root can reach it.
+In oneshot mode, stop `minimoni-collect.timer` and `minimoni-collect.service` instead, and start
+only the timer.
 
-`--dry-run` prints `status: up-to-date | absent | migration-pending | blocked` and changes nothing,
-so a deploy can verify the upgrade will apply before swapping the binary. A database that does not
-exist is `absent`, since minimoni creates it at the latest version. A real run first copies the
-database to `<db>.backup-pre-migrate-vN`, replacing an earlier copy (opt out: `--no-backup`). The
-copy holds the same data in a compacted file, so it can be smaller than the original.
+If the migration fails, nothing is installed and the old version starts again. When only the closing
+compaction failed (exit `2`, below), the database is already migrated and the old version refuses
+it: run the block again to finish the upgrade.
+
+`minimoni-migrate` runs with `sudo` because the systemd units keep the database where only root can
+reach it. Started by a path, it uses the executable `minimoni` in the path's directory, if any;
+otherwise, the one on `$PATH`. `--use PATH` gives another.
+
+`--dry-run` prints `status: up-to-date | absent | migration-pending | blocked` and changes nothing.
+A database that does not exist is `absent`, since minimoni creates it at the latest version. A real
+run first copies the database to `<db>.backup-pre-migrate-vN`, replacing an earlier copy (opt out:
+`--no-backup`). The copy holds the same data in a compacted file, so it can be smaller than the
+original.
 
 A real run exits `0` once migrated or when there is nothing to do (up to date, or no database); `1`
 when it refuses before changing anything (bad arguments, a failed check, a schema this build does
@@ -328,9 +345,7 @@ sudo systemctl enable --now minimoni-collect.timer
 The timer fires every minute (`OnCalendar=*:0/1`) and runs the oneshot service. Adjust the
 cadence by editing the `.timer` file.
 
-When upgrading to a release that changes the database schema, stop the service and run
-`minimoni-migrate` before starting it again; the daemon refuses to start against an
-unmigrated database. See [Upgrading](#upgrading).
+To upgrade to a release that changes the database schema, see [Upgrading](#upgrading).
 
 ## Configuration
 
