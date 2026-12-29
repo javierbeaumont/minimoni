@@ -1,4 +1,4 @@
-exclude: '^(vendor/|build/|\.dev/)'
+exclude: '^(vendor/|build/)'
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v6.0.0
@@ -93,14 +93,18 @@ repos:
         language: script
         pass_filenames: false
         always_run: true
-  # clang-tidy needs the musl toolchain + a generated build/embed.h, so it runs in
-  # Docker (see tools/clang-tidy.sh) at pre-push time to keep per-commit hooks fast.
+  # clang-tidy runs in Docker for the musl toolchain, and at pre-push to keep commits fast.
   - repo: local
     hooks:
       - id: clang-tidy
         name: clang-tidy (Docker, src/)
         entry: tools/clang-tidy.sh
         language: script
-        files: '^src/.*\.[ch]$'
+        files: |
+          (?x)^(
+            src/.*\.[ch]|
+            \.clang-tidy|
+            tools/(Dockerfile|(bundle|clang-tidy|toolchain-image)\.sh)
+          )$
         pass_filenames: false
         stages: [pre-push]
