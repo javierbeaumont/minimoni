@@ -156,12 +156,6 @@ static int  g_saved[3] = {-1, -1, -1}; /* copies of stdout and stderr, indexed b
 static char g_stderr_text[2048];
 static char g_stdout_text[256];
 
-static void fail(const char *what)
-{
-    printf("%s: %s\n", what, strerror(errno));
-    exit(1);
-}
-
 /* A reset seam and a fresh directory holding an empty database file. */
 static void fresh(void)
 {

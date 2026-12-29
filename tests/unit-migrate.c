@@ -19,12 +19,10 @@
  * along with minimoni. If not, see <https://www.gnu.org/licenses/>.
  */
 
-/* Unit tests for the parts of minimoni-migrate that run without the real `minimoni db exec`, which
- * the seam below replaces: migrations.c, the in-binary migration registry, and snapshot.c's file
- * handling around the copy.
+/* Unit tests for minimoni-migrate with migrate_exec() faked: migrations.c, preflight.c's
+ * integrity check and snapshot.c's file handling around the copy.
  *
- * Standalone (no framework). #includes the migrate .c modules directly so the static helpers are
- * reachable. */
+ * #includes them to reach migrations.c's static data. */
 
 #define _XOPEN_SOURCE 700
 
@@ -35,46 +33,76 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "runner.h"
+
 #include "../src/migrate/migrations.c"
+#include "../src/migrate/preflight.c"
 #include "../src/migrate/snapshot.c"
 
 /* --- The migrate_exec seam --- */
 
-/* The fake `minimoni db exec` records its last call, prints g_exec_out and returns g_exec_rc; on
- * success it writes COPY into the file its value names, as VACUUM INTO would. */
+struct answer {
+    const char *query;
+    const char *output;
+    int         result;
+};
+
+/* The fake migrate_exec records its last call. It gives back the output and result g_answers has
+ * for the query or, without one, g_exec_stdout and g_exec_result. On success it writes COPY into
+ * the file `value` names, as VACUUM INTO would. */
 #define COPY "a copy\n"
 
-static int         g_exec_rc;
-static const char *g_exec_out;
+static const struct answer *g_answers; /* NULL, or ends at an entry with no query */
+
+static int         g_exec_result;
+static const char *g_exec_stdout;
 static char        g_exec_sql[64];
 static char        g_exec_value[COPY_PATH_SIZE];
 static int         g_exec_saw_empty_private; /* that file existed, empty and 0600, when called */
 
+static void write_text(const char *path, const char *text)
+{
+    FILE *file = fopen(path, "w");
+
+    if (!file)
+        fail(path);
+
+    fputs(text, file);
+    fclose(file);
+}
+
 int migrate_exec(const char *minimoni_exec, const char *db_path, const char *sql, const char *value,
-                 char *out_buf, size_t out_size, char *err_buf, size_t err_size)
+                 char *stdout_text, size_t stdout_size, char *stderr_text, size_t stderr_size)
 {
     (void)minimoni_exec;
     (void)db_path;
+    const char *output = g_exec_stdout;
+    int         result = g_exec_result;
 
-    if (out_size > 0)
-        snprintf(out_buf, out_size, "%s", g_exec_out ? g_exec_out : "");
-    if (err_size > 0)
-        err_buf[0] = '\0';
+    for (const struct answer *answer = g_answers; answer && answer->query; answer++) {
+        if (strcmp(answer->query, sql) == 0) {
+            output = answer->output;
+            result = answer->result;
+        }
+    }
+
+    if (stdout_size > 0)
+        snprintf(stdout_text, stdout_size, "%s", output ? output : "");
+
+    if (stderr_size > 0)
+        stderr_text[0] = '\0';
 
     snprintf(g_exec_sql, sizeof(g_exec_sql), "%s", sql);
     snprintf(g_exec_value, sizeof(g_exec_value), "%s", value ? value : "");
 
-    struct stat st;
+    struct stat info;
     g_exec_saw_empty_private =
-        value && stat(value, &st) == 0 && st.st_size == 0 && (st.st_mode & 0777) == 0600;
+        value && stat(value, &info) == 0 && info.st_size == 0 && (info.st_mode & 0777) == 0600;
 
-    FILE *f = g_exec_rc == 0 && value ? fopen(value, "w") : NULL;
-    if (f) {
-        fputs(COPY, f);
-        fclose(f);
-    }
+    if (result == 0 && value)
+        write_text(value, COPY);
 
-    return g_exec_rc;
+    return result;
 }
 
 /* --- Test infrastructure --- */
@@ -85,11 +113,13 @@ static char g_dir[64];
 static void fresh(void)
 {
     snprintf(g_dir, sizeof(g_dir), "/tmp/minimoni-unit-migrate-XXXXXX");
-    if (!mkdtemp(g_dir))
-        g_dir[0] = '\0';
 
-    g_exec_rc = 0;
-    g_exec_out = NULL;
+    if (!mkdtemp(g_dir))
+        fail("mkdtemp");
+
+    g_answers = NULL;
+    g_exec_result = 0;
+    g_exec_stdout = NULL;
     g_exec_sql[0] = '\0';
     g_exec_value[0] = '\0';
     g_exec_saw_empty_private = 0;
@@ -111,15 +141,6 @@ static void in_dir(char *out, size_t cap, const char *name)
     snprintf(out, cap, "%s/%s", g_dir, name);
 }
 
-static void write_text(const char *path, const char *text)
-{
-    FILE *f = fopen(path, "w");
-    if (f) {
-        fputs(text, f);
-        fclose(f);
-    }
-}
-
 static int has_text(const char *path, const char *text)
 {
     char  buf[64] = "";
@@ -131,6 +152,40 @@ static int has_text(const char *path, const char *text)
     buf[n] = '\0';
 
     return strcmp(buf, text) == 0;
+}
+
+/* stderr goes to a file in the test's directory until captured(). */
+static void capture(void)
+{
+    char path[96];
+    in_dir(path, sizeof(path), "stderr");
+
+    fflush(stderr);
+    if (!freopen(path, "w", stderr))
+        fail(path);
+}
+
+/* What went to stderr since capture(). */
+static const char *captured(void)
+{
+    static char text[8192];
+    char        path[96];
+    in_dir(path, sizeof(path), "stderr");
+
+    fflush(stderr);
+    if (!freopen("/dev/null", "w", stderr))
+        fail("/dev/null");
+
+    FILE *file = fopen(path, "r");
+
+    if (!file)
+        fail(path);
+
+    size_t len = fread(text, 1, sizeof(text) - 1, file);
+    text[len] = '\0';
+    fclose(file);
+
+    return text;
 }
 
 static int exists(const char *path)
@@ -195,40 +250,40 @@ static int test_migrations_find_v1(void)
 static int test_v1_fingerprint_accepts_a_v02_database(void)
 {
     fresh();
-    g_exec_out = V1_SCHEMA_FINGERPRINT;
+    g_exec_stdout = V1_SCHEMA_FINGERPRINT;
 
-    int rc = migrations_find(1)->verify_source("minimoni", "metrics.db");
+    int result = migrations_find(1)->verify_source("minimoni", "metrics.db");
     int read_schema = strncmp(g_exec_sql, SCHEMA_QUERY, sizeof(g_exec_sql) - 1) == 0;
     drop();
 
-    return rc == 0 && read_schema ? 0 : 1;
+    return result == 0 && read_schema ? 0 : 1;
 }
 
 static int test_v1_fingerprint_refuses_an_extra_column(void)
 {
-    char        out[1024];
-    const char *end = "uptime_seconds:REAL:0\n";
     fresh();
-    snprintf(out, sizeof(out), "%.*suptime_seconds:REAL:0,my_extra_col:TEXT:0\n",
+    const char *end = "uptime_seconds:REAL:0\n";
+    char        schema[1024];
+    snprintf(schema, sizeof(schema), "%.*suptime_seconds:REAL:0,my_extra_col:TEXT:0\n",
              (int)(strstr(V1_SCHEMA_FINGERPRINT, end) - V1_SCHEMA_FINGERPRINT),
              V1_SCHEMA_FINGERPRINT);
-    g_exec_out = out;
+    g_exec_stdout = schema;
 
-    int rc = migrations_find(1)->verify_source("minimoni", "metrics.db");
+    int result = migrations_find(1)->verify_source("minimoni", "metrics.db");
     drop();
 
-    return rc == 1 ? 0 : 1;
+    return result == 1 ? 0 : 1;
 }
 
 static int test_v1_fingerprint_refuses_when_the_schema_cannot_be_read(void)
 {
     fresh();
-    g_exec_rc = 1;
+    g_exec_result = 1;
 
-    int rc = migrations_find(1)->verify_source("minimoni", "metrics.db");
+    int result = migrations_find(1)->verify_source("minimoni", "metrics.db");
     drop();
 
-    return rc == 1 ? 0 : 1;
+    return result == 1 ? 0 : 1;
 }
 
 /* No migration starts from version 99 (unknown future version). */
@@ -243,6 +298,51 @@ static int test_migrations_v0_script_bumps_user_version(void)
     if (!m || !m->script)
         return 1;
     return (strstr(m->script, "PRAGMA user_version = 1") != NULL) ? 0 : 1;
+}
+
+/* --- Tests: preflight.c --- */
+
+enum check { INTEGRITY, APPLICATION_ID, TIMESTAMP, USER_VERSION, NUM_CHECKS };
+
+/* What a minimoni database answers. */
+static const struct answer SOUND[NUM_CHECKS + 1] = {
+    [INTEGRITY] = {"PRAGMA integrity_check(1)", "ok\n", 0},
+    [APPLICATION_ID] = {"PRAGMA application_id", "1836019305\n", 0},
+    [TIMESTAMP] = {"SELECT COUNT(*) FROM pragma_table_info('metrics') WHERE name='timestamp'",
+                   "1\n", 0},
+    [USER_VERSION] = {"PRAGMA user_version", "2\n", 0},
+};
+
+/* Preflight prints only `reason` and returns no version when the database is sound but for `check`,
+ * which gives `output` and `result`. */
+static int preflight_refuses(enum check check, const char *output, int result, const char *reason)
+{
+    struct answer answers[NUM_CHECKS + 1];
+    memcpy(answers, SOUND, sizeof(answers));
+    answers[check].output = output;
+    answers[check].result = result;
+
+    fresh();
+    g_answers = answers;
+    int version = -1;
+    capture();
+    int preflight_result = migrate_preflight("minimoni", "metrics.db", &version);
+
+    int ok = strcmp(captured(), reason) == 0 && preflight_result == 1 && version == -1;
+    drop();
+
+    return ok;
+}
+
+static int test_preflight_refuses_a_damaged_database(void)
+{
+    int ok = preflight_refuses(
+        INTEGRITY,
+        "*** in database main ***\nTree 6 page 60: btreeInitPage() returns error code 11\n", 0,
+        "migrate: PRAGMA integrity_check failed (first problem: '*** in database main ***\n"
+        "Tree 6 page 60: btreeInitPage() returns error code 11'); refusing to migrate a damaged database\n");
+
+    return ok ? 0 : 1;
 }
 
 /* --- Tests: snapshot.c --- */
@@ -352,14 +452,15 @@ static int test_snapshot_clears_a_stale_temporary(void)
 static int test_snapshot_failed_copy_keeps_the_earlier_backup(void)
 {
     fresh();
-    char dst[128], tmp[160];
+    char dst[128];
+    char temporary[160];
     in_dir(dst, sizeof(dst), "db.backup");
-    snprintf(tmp, sizeof(tmp), "%s.tmp", dst);
+    snprintf(temporary, sizeof(temporary), "%s.tmp", dst);
     write_text(dst, "earlier");
-    g_exec_rc = 1;
+    g_exec_result = 1;
 
-    int ok =
-        migrate_snapshot("minimoni", "db", dst) != 0 && has_text(dst, "earlier") && !exists(tmp);
+    int ok = migrate_snapshot("minimoni", "db", dst) != 0 && has_text(dst, "earlier") &&
+             !exists(temporary);
     drop();
 
     return ok ? 0 : 1;
@@ -403,9 +504,7 @@ static int test_snapshot_takes_the_longest_path(void)
 
 /* --- Runner ------------------------------------------------------------- */
 
-#include "runner.h"
-
-static const test_t ALL_TESTS[] = {
+static const struct test ALL_TESTS[] = {
     /* migrations.c */
     T(migrations_latest_version),
     T(migrations_find_v0),
@@ -415,6 +514,8 @@ static const test_t ALL_TESTS[] = {
     T(v1_fingerprint_refuses_when_the_schema_cannot_be_read),
     T(migrations_find_unknown),
     T(migrations_v0_script_bumps_user_version),
+    /* preflight.c */
+    T(preflight_refuses_a_damaged_database),
     /* snapshot.c */
     T(snapshot_copies_through_a_temporary_file),
     T(snapshot_replaces_an_earlier_backup),

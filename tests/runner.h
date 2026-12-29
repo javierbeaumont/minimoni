@@ -26,8 +26,11 @@
 #ifndef MINIMONI_TEST_RUNNER_H
 #define MINIMONI_TEST_RUNNER_H
 
+#include <errno.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 typedef struct test {
     const char *name;
@@ -36,6 +39,13 @@ typedef struct test {
 
 /* Build a test_t entry whose function is `test_<n>`. */
 #define T(n) {#n, test_##n}
+
+/* Prints why `what` failed, from errno, and ends the suite. */
+static inline void fail(const char *what)
+{
+    printf("%s: %s\n", what, strerror(errno));
+    exit(1);
+}
 
 /* Runs each test and prints whether it passed. Returns 0 if all did, 1 if any failed. From main():
  *
