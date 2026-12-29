@@ -30,7 +30,7 @@ For security-sensitive issues, see [SECURITY.md](SECURITY.md).
 - New functionality with testable logic should come with a test: add it under `tests/` so it runs as
   part of `make test`.
 - Follow the existing K&R/Linux style (4-space indent, 100-col limit). A `.clang-format` is
-  provided.
+  provided. In C, keep each printed line in one string, even past the limit, so `grep` finds it.
 - Sign your commits if possible (`git commit -S`).
 
 ## Building and testing
