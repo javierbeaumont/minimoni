@@ -263,7 +263,8 @@ it: run the block again to finish the upgrade.
 
 `minimoni-migrate` runs with `sudo` because the systemd units keep the database where only root can
 reach it. Started by a path, it uses the executable `minimoni` in the path's directory, if any;
-otherwise, the one on `$PATH`. `--use PATH` gives another.
+otherwise, the one on `$PATH`. `--use PATH` gives another. `<db_path>` and `--use PATH` take at most
+255 bytes each; a `minimoni` beside `minimoni-migrate` with a longer path is skipped.
 
 `--dry-run` prints `status: up-to-date | absent | migration-pending | blocked` and changes nothing.
 A database that does not exist is `absent`, since minimoni creates it at the latest version. A real

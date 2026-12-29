@@ -48,16 +48,12 @@ static int remove_file(const char *path)
 static int remove_sidecars(const char *path)
 {
     static const char *const SUFFIXES[] = {"-journal", "-wal", "-shm"};
-    char                     side[1100];
+    char                     sidecar[COPY_PATH_SIZE];
 
     for (size_t i = 0; i < sizeof(SUFFIXES) / sizeof(SUFFIXES[0]); i++) {
-        int n = snprintf(side, sizeof(side), "%s%s", path, SUFFIXES[i]);
-        if (n < 0 || (size_t)n >= sizeof(side)) {
-            fprintf(stderr, "migrate: the path '%s' is too long\n", path);
-            return -1;
-        }
+        snprintf(sidecar, sizeof(sidecar), "%s%s", path, SUFFIXES[i]);
 
-        if (remove_file(side) != 0)
+        if (remove_file(sidecar) != 0)
             return -1;
     }
 
@@ -68,34 +64,33 @@ int migrate_snapshot(const char *minimoni_exec, const char *src_path, const char
 {
     /* The copy is written under a temporary name and renamed over dst only once complete, so a
      * failed copy leaves an earlier one as it was. */
-    char tmp[1100];
-    int  n = snprintf(tmp, sizeof(tmp), "%s.tmp", dst_path);
-    if (n < 0 || (size_t)n >= sizeof(tmp)) {
-        fprintf(stderr, "migrate: the path '%s' is too long\n", dst_path);
-        return 1;
-    }
+    char partial[COPY_PATH_SIZE];
+    snprintf(partial, sizeof(partial), "%s.tmp", dst_path);
 
-    if (remove_file(tmp) != 0 || remove_sidecars(tmp) != 0)
+    if (remove_file(partial) != 0 || remove_sidecars(partial) != 0)
         return 1;
 
     /* Created here to give the copy mode 0600; VACUUM INTO fills an empty file like a new one. */
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    int fd = open(partial, O_WRONLY | O_CREAT | O_EXCL, 0600);
+
     if (fd < 0) {
-        fprintf(stderr, "migrate: cannot create '%s': %s\n", tmp, strerror(errno));
+        fprintf(stderr, "migrate: cannot create '%s': %s\n", partial, strerror(errno));
         return 1;
     }
+
     close(fd);
 
-    char out[64], err[1024];
-    int  rc = migrate_exec(minimoni_exec, src_path, "VACUUM INTO ?1", tmp, out, sizeof(out), err,
-                           sizeof(err));
+    char stdout_text[64];
+    char stderr_text[1024];
+    int  result = migrate_exec(minimoni_exec, src_path, "VACUUM INTO ?1", partial, stdout_text,
+                               sizeof(stdout_text), stderr_text, sizeof(stderr_text));
 
-    if (rc != 0) {
-        fprintf(stderr, "migrate: copying '%s' to '%s' failed (db exec rc=%d)\n", src_path, tmp,
-                rc);
-        if (err[0])
-            fputs(err, stderr);
-        unlink(tmp);
+    if (result != 0) {
+        fprintf(stderr, "migrate: copying '%s' to '%s' failed (db exec rc=%d)\n", src_path, partial,
+                result);
+        if (stderr_text[0])
+            fputs(stderr_text, stderr);
+        unlink(partial);
 
         return 1;
     }
@@ -103,13 +98,13 @@ int migrate_snapshot(const char *minimoni_exec, const char *src_path, const char
     /* dst's sidecars belong to the file being replaced; left beside the copy, they would be applied
      * to it. rename replaces dst itself, never what a symlink there points to. */
     if (remove_sidecars(dst_path) != 0) {
-        unlink(tmp);
+        unlink(partial);
         return 1;
     }
 
-    if (rename(tmp, dst_path) != 0) {
+    if (rename(partial, dst_path) != 0) {
         fprintf(stderr, "migrate: cannot replace '%s': %s\n", dst_path, strerror(errno));
-        unlink(tmp);
+        unlink(partial);
 
         return 1;
     }

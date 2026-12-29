@@ -24,6 +24,9 @@
 
 #include <stddef.h>
 
+/* The longest <db_path> and --use PATH, in bytes: what minimoni takes for collect.db. */
+#define MAX_PATH_LEN 255
+
 /* Invoke `<minimoni_exec> db exec <db_path> <sql> [value]` as a child process. SQL is passed as a
  * single argv element (no shell), so no quoting is needed. `value`, when not NULL, is what the
  * SQL's ?1 takes.

@@ -28,9 +28,7 @@
 #include "snapshot.h"
 
 #include <errno.h>
-#include <libgen.h>
 #include <signal.h>
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -73,36 +71,24 @@ static void usage(const char *program)
             program, program, program);
 }
 
-/* snprintf that treats truncation as failure: the length written, or -1 unless it all fit. */
-[[nodiscard]] [[gnu::format(printf, 3, 4)]] static int fit_printf(char *buf, size_t cap,
-                                                                  const char *fmt, ...)
+/* The minimoni to run: `use_path` (--use); else, when argv0 is a path, the executable in its
+ * directory, if any, whose path fits in `colocated`; else "minimoni", which execvp looks for on
+ * $PATH. */
+static const char *resolve_minimoni_exec(const char *argv0, const char *use_path,
+                                         char colocated[MAX_PATH_LEN + 1])
 {
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(buf, cap, fmt, ap);
-    va_end(ap);
+    if (use_path)
+        return use_path;
 
-    return n >= 0 && (size_t)n < cap ? n : -1;
-}
-
-/* The minimoni to run: `cli_value` (--use); else, when argv0 is a path, the executable in its
- * directory, if any, written into `colocated`; else "minimoni", which execvp looks for on $PATH. */
-static const char *resolve_minimoni_exec(const char *argv0, const char *cli_value, char *colocated,
-                                         size_t colocated_size)
-{
-    if (cli_value)
-        return cli_value;
+    const char *slash = strrchr(argv0, '/');
 
     /* A bare name does not say where the program is. */
-    if (!strchr(argv0, '/'))
+    if (!slash)
         return "minimoni";
 
-    /* dirname() may modify its argument. */
-    char argv0_copy[1024];
-    if (fit_printf(argv0_copy, sizeof(argv0_copy), "%s", argv0) < 0)
-        return "minimoni";
+    int dir_len = (int)(slash - argv0);
 
-    if (fit_printf(colocated, colocated_size, "%s/minimoni", dirname(argv0_copy)) < 0)
+    if (snprintf(colocated, MAX_PATH_LEN + 1, "%.*s/minimoni", dir_len, argv0) > MAX_PATH_LEN)
         return "minimoni";
 
     struct stat info;
@@ -112,11 +98,11 @@ static const char *resolve_minimoni_exec(const char *argv0, const char *cli_valu
     return "minimoni";
 }
 
-/* Remove a temporary database file and its WAL/SHM sidecars, ignoring
- * any that do not exist. Used to clean up the dry-run scratch copy. */
+/* Remove a dry run's copy and its -wal and -shm. */
 static void remove_db_with_sidecars(const char *path)
 {
-    char sidecar[1100];
+    char sidecar[COPY_PATH_SIZE + sizeof("-wal")];
+
     unlink(path);
     snprintf(sidecar, sizeof(sidecar), "%s-wal", path);
     unlink(sidecar);
@@ -124,26 +110,14 @@ static void remove_db_with_sidecars(const char *path)
     unlink(sidecar);
 }
 
-/* Run the migration chain.
- *
- * Normal mode (dry_run = 0): the light checks (preflight + source
- * fingerprint) run first and abort on any failure; then the migration is
- * applied to `db_path` itself, with a snapshot beforehand unless
- * do_backup is 0.
- *
- * Dry-run mode (dry_run = 1): the same light checks run, then the
- * migration is rehearsed on a throwaway copy of the database next to the
- * original (same filesystem, so disk-space conditions match the real
- * run). The original is never touched and no permanent snapshot is left.
- * A machine-readable `status:` line is printed to stdout; the exit code
- * is binary (0 = safe / nothing to do, 1 = would not apply). do_backup
- * is irrelevant in this mode. */
+/* Run the migration chain and return the exit code. A dry run rehearses the steps on a throwaway
+ * copy beside db_path: on its filesystem, unless db_path is a symlink to another. */
 static int do_migrate(const char *minimoni_exec, const char *db_path, int do_backup, int dry_run,
                       int force)
 {
-    /* minimoni creates a missing database at the latest version, so there is nothing to migrate. */
-    struct stat st;
-    if (stat(db_path, &st) != 0 && errno == ENOENT) {
+    /* minimoni creates a missing database at the latest version. */
+    struct stat info;
+    if (stat(db_path, &info) != 0 && errno == ENOENT) {
         fprintf(stderr, "migrate: %s does not exist; nothing to migrate\n", db_path);
         if (dry_run)
             printf("status: absent\n");
@@ -152,6 +126,7 @@ static int do_migrate(const char *minimoni_exec, const char *db_path, int do_bac
     }
 
     int current = -1;
+
     if (migrate_preflight(minimoni_exec, db_path, &current) != 0) {
         if (dry_run)
             printf("status: blocked\n");
@@ -171,26 +146,23 @@ static int do_migrate(const char *minimoni_exec, const char *db_path, int do_bac
     }
 
     if (current > latest) {
-        fprintf(stderr,
-                "migrate: database is at user_version=%d, but this build only "
-                "knows up to %d; refusing\n",
-                current, latest);
+        fprintf(
+            stderr,
+            "migrate: database is at user_version=%d, but this build only knows up to %d; refusing\n",
+            current, latest);
         if (dry_run)
             printf("status: blocked\n");
 
         return 1;
     }
 
-    /* Verify the source schema fingerprint of the FIRST migration in the chain BEFORE snapshotting.
-     * If the canonical schema doesn't match, we have no business writing to (or even copying) this
-     * database. Subsequent migrations are not pre-verified: their source schema is whatever the
-     * previous migration's script produced; hand-audited C we trust by construction. This light
-     * check runs in both modes, unless --force tells us the operator has reviewed a non-canonical
-     * schema and accepts it. */
+    /* Only the first step's source schema is checked: each later step starts from what the previous
+     * one produced. The check comes before anything is copied or written. */
     if (force) {
         fprintf(stderr, "migrate: --force given, skipping the schema fingerprint check\n");
     } else {
-        const migration_t *first = migrations_find(current);
+        const struct migration *first = migrations_find(current);
+
         if (first && first->verify_source && first->verify_source(minimoni_exec, db_path) != 0) {
             if (dry_run)
                 printf("status: blocked\n");
@@ -199,20 +171,11 @@ static int do_migrate(const char *minimoni_exec, const char *db_path, int do_bac
         }
     }
 
-    /* Choose the target the migration script is applied to:
-     *   - dry-run: a throwaway copy beside the original, discarded after.
-     *   - normal:  the database itself, snapshotted first unless --no-backup. */
     const char *target = db_path;
-    char        dry_path[1024];
+    char        dry_path[COPY_PATH_SIZE];
+
     if (dry_run) {
-        if (fit_printf(dry_path, sizeof(dry_path), "%s.dry-run-%d", db_path, (int)getpid()) < 0) {
-            fprintf(stderr, "migrate: the dry-run copy path does not fit in %zu bytes\n",
-                    sizeof(dry_path) - 1);
-            printf("status: blocked\n");
-
-            return 1;
-        }
-
+        snprintf(dry_path, sizeof(dry_path), "%s.dry-run-%d", db_path, (int)getpid());
         remove_db_with_sidecars(dry_path); /* clear any stale leftover */
         fprintf(stderr, "migrate: dry-run, rehearsing on copy %s\n", dry_path);
 
@@ -225,15 +188,8 @@ static int do_migrate(const char *minimoni_exec, const char *db_path, int do_bac
 
         target = dry_path;
     } else if (do_backup) {
-        char backup_path[1024];
-        if (fit_printf(backup_path, sizeof(backup_path), "%s.backup-pre-migrate-v%d", db_path,
-                       current) < 0) {
-            fprintf(stderr, "migrate: the backup path does not fit in %zu bytes; nothing changed\n",
-                    sizeof(backup_path) - 1);
-
-            return 3;
-        }
-
+        char backup_path[COPY_PATH_SIZE];
+        snprintf(backup_path, sizeof(backup_path), "%s.backup-pre-migrate-v%d", db_path, current);
         fprintf(stderr, "migrate: snapshotting to %s\n", backup_path);
 
         if (migrate_snapshot(minimoni_exec, db_path, backup_path) != 0)
@@ -242,51 +198,53 @@ static int do_migrate(const char *minimoni_exec, const char *db_path, int do_bac
         fprintf(stderr, "migrate: --no-backup specified, skipping snapshot\n");
     }
 
-    /* Apply migrations one by one until we reach `latest` or run out. */
-    int rc_apply = 0;
-    while (current < latest) {
-        const migration_t *m = migrations_find(current);
-        if (!m) {
-            fprintf(stderr,
-                    "migrate: no migration registered for user_version=%d; "
-                    "this build cannot continue\n",
-                    current);
+    int exit_code = 0;
 
-            rc_apply = 2;
+    while (current < latest) {
+        const struct migration *migration = migrations_find(current);
+
+        if (!migration) {
+            fprintf(
+                stderr,
+                "migrate: no migration registered for user_version=%d; this build cannot continue\n",
+                current);
+
+            exit_code = 2;
             break;
         }
 
         fprintf(stderr, "migrate: %sapplying v%d -> v%d\n", dry_run ? "dry-run, " : "",
-                m->from_version, m->to_version);
+                migration->from_version, migration->to_version);
 
-        char out[256], err[1024];
-        int  rc = migrate_exec(minimoni_exec, target, m->script, NULL, out, sizeof(out), err,
-                               sizeof(err));
+        char stdout_text[256];
+        char stderr_text[1024];
+        int  result = migrate_exec(minimoni_exec, target, migration->script, NULL, stdout_text,
+                                   sizeof(stdout_text), stderr_text, sizeof(stderr_text));
 
-        if (rc != 0) {
-            fprintf(stderr, "migrate: v%d -> v%d failed (db exec rc=%d)\n", m->from_version,
-                    m->to_version, rc);
-            if (err[0])
-                fputs(err, stderr);
+        if (result != 0) {
+            fprintf(stderr, "migrate: v%d -> v%d failed (db exec rc=%d)\n", migration->from_version,
+                    migration->to_version, result);
+            if (stderr_text[0])
+                fputs(stderr_text, stderr);
+
             if (!dry_run && do_backup) {
-                fprintf(stderr,
-                        "migrate: transaction was rolled back. The snapshot at "
-                        "%s.backup-pre-migrate-v%d is intact if you need to "
-                        "restore manually.\n",
-                        db_path, m->from_version);
+                fprintf(
+                    stderr,
+                    "migrate: transaction was rolled back. The snapshot at %s.backup-pre-migrate-v%d is intact if you need to restore manually.\n",
+                    db_path, migration->from_version);
             }
 
-            rc_apply = 2;
+            exit_code = 2;
             break;
         }
 
-        current = m->to_version;
+        current = migration->to_version;
     }
 
     if (dry_run) {
         remove_db_with_sidecars(dry_path);
 
-        if (rc_apply == 0) {
+        if (exit_code == 0) {
             fprintf(stderr, "migrate: dry-run OK, no changes written to %s\n", db_path);
             printf("status: migration-pending\n");
 
@@ -299,16 +257,15 @@ static int do_migrate(const char *minimoni_exec, const char *db_path, int do_bac
         return 1;
     }
 
-    if (rc_apply != 0)
-        return rc_apply;
+    if (exit_code != 0)
+        return exit_code;
 
-    /* Close every upgrade with a consolidation + VACUUM, so the daemon starts on a compacted DB: a
-     * v0.1 database holds only raw rows, which the daemon's first consolidation would DELETE,
-     * leaving the freed pages bloating the file. Reached only after a real migration, so it runs
-     * once, never on a re-run. */
-    int rc_compact = migrate_consolidate_and_vacuum(minimoni_exec, db_path);
-    if (rc_compact != 0)
-        return rc_compact;
+    /* A v0.1 database holds only raw rows: minimoni's first consolidation would delete the old ones
+     * and leave the freed pages in the file. */
+    int compact_result = migrate_consolidate_and_vacuum(minimoni_exec, db_path);
+
+    if (compact_result != 0)
+        return compact_result;
 
     fprintf(stderr, "migrate: success, database at user_version=%d\n", current);
 
@@ -324,8 +281,8 @@ int main(int argc, char **argv)
     int         do_backup = 1;
     int         dry_run = 0;
     int         force = 0;
-    const char *cli_use = NULL;
     const char *db_path = NULL;
+    const char *use_path = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
@@ -359,7 +316,7 @@ int main(int argc, char **argv)
                 return 1;
             }
 
-            cli_use = argv[++i];
+            use_path = argv[++i];
             continue;
         }
 
@@ -388,14 +345,19 @@ int main(int argc, char **argv)
     }
 
     if (force && !do_backup) {
-        fprintf(stderr, "migrate: --force cannot be combined with --no-backup "
-                        "(a backup is mandatory when forcing past the fingerprint)\n");
+        fprintf(
+            stderr,
+            "migrate: --force cannot be combined with --no-backup (a backup is mandatory when forcing past the fingerprint)\n");
         return 1;
     }
 
-    char        colocated[1024];
-    const char *minimoni_exec =
-        resolve_minimoni_exec(argv[0], cli_use, colocated, sizeof(colocated));
+    if (strlen(db_path) > MAX_PATH_LEN || (use_path && strlen(use_path) > MAX_PATH_LEN)) {
+        fprintf(stderr, "migrate: <db_path> or --use PATH is longer than %d bytes\n", MAX_PATH_LEN);
+        return 1;
+    }
+
+    char        colocated[MAX_PATH_LEN + 1];
+    const char *minimoni_exec = resolve_minimoni_exec(argv[0], use_path, colocated);
 
     return do_migrate(minimoni_exec, db_path, do_backup, dry_run, force);
 }

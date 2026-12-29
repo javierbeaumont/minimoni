@@ -47,7 +47,7 @@
 static int         g_exec_rc;
 static const char *g_exec_out;
 static char        g_exec_sql[64];
-static char        g_exec_value[1200];
+static char        g_exec_value[COPY_PATH_SIZE];
 static int         g_exec_saw_empty_private; /* that file existed, empty and 0600, when called */
 
 int migrate_exec(const char *minimoni_exec, const char *db_path, const char *sql, const char *value,
@@ -381,17 +381,21 @@ static int test_snapshot_onto_a_directory_fails(void)
     return ok ? 0 : 1;
 }
 
-/* Refused before anything is created or run. */
-static int test_snapshot_path_too_long_fails(void)
+static int test_snapshot_takes_the_longest_path(void)
 {
-    fresh();
-    char dst[1200];
-    snprintf(dst, sizeof(dst), "%s/", g_dir);
-    size_t len = strlen(dst);
-    memset(dst + len, 'a', sizeof(dst) - 1 - len);
-    dst[sizeof(dst) - 1] = '\0';
+    static const char NAME[] = "db.backup-pre-migrate-v2147483647";
+    char              dst[COPY_PATH_SIZE];
+    char              journal[COPY_PATH_SIZE + 16];
+    size_t            name_at = MAX_PATH_LEN - strlen("db");
 
-    int ok = migrate_snapshot("minimoni", "db", dst) != 0 && g_exec_sql[0] == '\0';
+    fresh();
+    snprintf(dst, sizeof(dst), "%s%0*d%s", g_dir, (int)(name_at - strlen(g_dir)), 0, NAME);
+    memset(dst + strlen(g_dir), '/', name_at - strlen(g_dir));
+    snprintf(journal, sizeof(journal), "%s.tmp-journal", dst);
+    write_text(journal, "leftover");
+
+    int ok =
+        migrate_snapshot("minimoni", "db", dst) == 0 && has_text(dst, COPY) && !exists(journal);
     drop();
 
     return ok ? 0 : 1;
@@ -420,7 +424,7 @@ static const test_t ALL_TESTS[] = {
     T(snapshot_clears_a_stale_temporary),
     T(snapshot_failed_copy_keeps_the_earlier_backup),
     T(snapshot_onto_a_directory_fails),
-    T(snapshot_path_too_long_fails),
+    T(snapshot_takes_the_longest_path),
 };
 
 int main(void)
