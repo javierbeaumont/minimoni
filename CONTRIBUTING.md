@@ -75,21 +75,21 @@ make release-linux
 
 ## Linting
 
-Formatting and static checks run through [pre-commit](https://pre-commit.com).
-Install the hooks once and they run automatically on every commit (and on push
-for the heavier checks):
+Formatting and static checks run through [pre-commit](https://pre-commit.com), which
+[uv](https://docs.astral.sh/uv/) installs at its locked version. Install the hooks once and they run
+on every commit and push, clang-tidy only on push:
 
 ```sh
-pip install pre-commit
-pre-commit install --install-hooks
-pre-commit install --hook-type pre-push   # clang-tidy runs here
+make hooks
 ```
+
+After `tools/pre-commit/uv.lock` changes, `make lint` updates pre-commit.
 
 To run the checks on demand:
 
 ```sh
-pre-commit run --all-files   # format, eslint, shellcheck, gitleaks, codespell, ...
-make tidy                    # clang-tidy over src/ in Docker
+make lint   # format, eslint, shellcheck, gitleaks, codespell, ...
+make tidy   # clang-tidy over src/ in Docker
 ```
 
 ## Continuous integration

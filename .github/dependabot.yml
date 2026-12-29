@@ -39,3 +39,18 @@ updates:
           - "*"
     schedule:
       interval: monthly
+
+  - package-ecosystem: uv
+    directory: /tools/pre-commit
+    allow:
+      - dependency-type: all
+    commit-message:
+      prefix: ci
+    cooldown:
+      default-days: 7
+    groups:
+      pre-commit:
+        patterns:
+          - "*"
+    schedule:
+      interval: monthly

@@ -1,0 +1,14 @@
+[project]
+name = "minimoni-hooks"
+version = "0"
+requires-python = ">=3.15"
+dependencies = ["pre-commit"]
+
+# Only locks uv's version.
+[dependency-groups]
+uv = ["uv"]
+
+[tool.uv]
+# uv.lock does not record build dependencies.
+no-build = true
+package = false

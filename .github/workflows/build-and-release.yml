@@ -173,7 +173,7 @@ jobs:
           # The official semver.org regex, verbatim, with a "v" prefix. It is PCRE
           # (\d, non-capturing groups), so it needs grep -P: bash's =~ is ERE.
           SEMVER='^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$'
-          if ! printf '%s\n' "$TAG_NAME" | grep -Pq "$SEMVER"; then
+          if ! grep -Pq "$SEMVER" <<<"$TAG_NAME"; then
             echo "refusing to release from tag '$TAG_NAME': not semver (vMAJOR.MINOR.PATCH)" >&2
             exit 1
           fi

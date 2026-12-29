@@ -29,6 +29,7 @@ LDFLAGS = $(LINK) -lpthread -lm
 LDFLAGS_DEBUG = -lpthread -lm
 
 CLANG_FORMAT ?= clang-format
+PRE_COMMIT = uv run --locked --project tools/pre-commit pre-commit
 
 # Pinned toolchain image (test stage of tools/Dockerfile).
 CI_IMAGE = minimoni-toolchain
@@ -67,8 +68,9 @@ VENDOR_OBJ_DEBUG   = $(patsubst vendor/%.c,build/debug/%.o,$(VENDOR))
 VENDOR_CC = $(CC) $(CFLAGS) -Wno-unused-but-set-variable $(SQLITE_FLAGS) \
   $(CIVETWEB_FLAGS) $(BEARSSL_INC) -Ivendor -Isrc -Ibuild -c
 
-.PHONY: all embed release release-linux ci-image debug tidy test-unit test-integration test-e2e \
-        check-glibc check-musl check-pie check-systemd test fmt clean-build clean
+.PHONY: all embed release release-linux ci-image debug hooks lint tidy test-unit \
+        test-integration test-e2e check-glibc check-musl check-pie check-systemd test fmt \
+        clean-build clean
 
 all: embed minimoni minimoni-migrate
 
@@ -125,8 +127,14 @@ debug: embed $(VENDOR_OBJ_DEBUG) $(BEARSSL_LIB)
 	  $(SQLITE_FLAGS) $(CIVETWEB_FLAGS) $(BEARSSL_INC) -Ivendor -Isrc -Ibuild \
 	  -o build/minimoni-debug $(SRC) $(VENDOR_OBJ_DEBUG) $(BEARSSL_LIB) $(LDFLAGS_DEBUG)
 
+hooks:
+	$(PRE_COMMIT) install --hook-type pre-commit --hook-type pre-push --install-hooks
+
+lint:
+	$(PRE_COMMIT) run --all-files --show-diff-on-failure
+
 tidy:
-	pre-commit run clang-tidy --all-files --hook-stage pre-push
+	$(PRE_COMMIT) run clang-tidy --all-files --hook-stage pre-push
 
 # Unit tests (Docker): the db.c <-> migrate mirror check, then one C suite per module (shared
 # tests/runner.h; unit-http uses tests/embed.h, hence no -Ibuild), plus the JS suites via
@@ -262,8 +270,7 @@ test: test-unit test-integration test-e2e
 fmt:
 	find src tests -name '*.[ch]' | xargs $(CLANG_FORMAT) -i
 
-# Everything this repo generates. Keeps the vendored BearSSL lib, which only changes
-# on a vendor bump: rebuilding it on every gate run costs more than it catches.
+# Keeps the BearSSL lib, which only changes on a vendor bump.
 clean-build:
 	rm -f minimoni minimoni-migrate
 	rm -rf build

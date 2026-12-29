@@ -16,23 +16,33 @@ jobs:
   pre-commit:
     name: pre-commit
     runs-on: ubuntu-latest
+    env:
+      PRE_COMMIT_COLOR: always
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          python-version: '3.x'
+          version-file: tools/pre-commit/uv.lock
+
+      - name: Cache the hooks' environments
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pre-commit
+          key: hooks-${{ hashFiles('.pre-commit-config.yaml', 'tools/pre-commit/uv.lock') }}
 
       - name: Run the commit-stage hooks
-        uses: pre-commit/action@2c7b3805fd2a0fd8c1884dcaebf91fc102a13ecd # v3.0.1
+        run: make lint
 
   clang-tidy:
     name: Clang-Tidy
     runs-on: ubuntu-latest
+    env:
+      PRE_COMMIT_COLOR: always
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -49,10 +59,10 @@ jobs:
               docker login --username "$DOCKERHUB_USERNAME" --password-stdin
           fi
 
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          python-version: '3.x'
+          version-file: tools/pre-commit/uv.lock
 
       - name: Restore the toolchain image
         id: toolchain
@@ -66,9 +76,7 @@ jobs:
         run: docker load -i "$RUNNER_TEMP/toolchain.tar"
 
       - name: Run clang-tidy
-        uses: pre-commit/action@2c7b3805fd2a0fd8c1884dcaebf91fc102a13ecd # v3.0.1
-        with:
-          extra_args: clang-tidy --all-files --hook-stage pre-push
+        run: make tidy
 
       - name: Save the toolchain image
         if: steps.toolchain.outputs.cache-hit != 'true'
