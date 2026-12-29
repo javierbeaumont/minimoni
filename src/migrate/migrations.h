@@ -41,7 +41,7 @@
  * non-zero on a structural deviation (which causes minimoni-migrate to
  * refuse without writing). The function is responsible for printing the
  * failure reason to stderr. */
-typedef struct {
+typedef struct migration {
     int from_version;
     int to_version;
     int (*verify_source)(const char *minimoni_exec, const char *db_path);
