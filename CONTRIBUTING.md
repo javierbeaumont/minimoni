@@ -88,8 +88,9 @@ After `tools/pre-commit/uv.lock` changes, `make lint` updates pre-commit.
 To run the checks on demand:
 
 ```sh
-make lint   # format, eslint, shellcheck, gitleaks, codespell, ...
-make tidy   # clang-tidy over src/ in Docker
+make check-secrets   # secrets in the branch's history
+make lint            # codespell, eslint, format, shellcheck, ...
+make tidy            # clang-tidy over src/ in Docker
 ```
 
 ## Continuous integration

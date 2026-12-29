@@ -22,9 +22,12 @@ jobs:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # For the history scan.
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up uv
+        id: uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version-file: tools/pre-commit/uv.lock
@@ -37,6 +40,11 @@ jobs:
 
       - name: Run the commit-stage hooks
         run: make lint
+
+      # A leak is reported even if the hooks above fail.
+      - name: Scan the history for secrets
+        if: ${{ !cancelled() && steps.uv.outcome == 'success' }}
+        run: make check-secrets
 
   clang-tidy:
     name: Clang-Tidy
