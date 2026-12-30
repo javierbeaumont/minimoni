@@ -129,32 +129,28 @@ int migrate_consolidate_and_vacuum(const char *minimoni_exec, const char *db_pat
         return 2;
     }
 
-    /* The first pass folds the whole backlog; the others, only what has come due since. */
-    fprintf(stderr, "migrate: consolidating tiers\n");
-    for (size_t i = 0; i < NUM_TIER_TRANSITIONS + 3; i++) {
-        if (build_consolidate_sql(sql, CONSOLIDATE_SQL_SIZE, (long)time(NULL)) != 0) {
-            fprintf(stderr, "migrate: consolidate SQL does not fit in %d bytes\n",
-                    CONSOLIDATE_SQL_SIZE);
-            free(sql);
+    if (build_consolidate_sql(sql, CONSOLIDATE_SQL_SIZE, (long)time(NULL)) != 0) {
+        fprintf(stderr, "migrate: consolidate SQL does not fit in %d bytes\n",
+                CONSOLIDATE_SQL_SIZE);
+        free(sql);
 
-            return 2;
-        }
-
-        if (migrate_exec(minimoni_exec, db_path, sql, NULL, NULL, 0, "consolidate the tiers") !=
-            0) {
-            free(sql);
-
-            return 2;
-        }
+        return 2;
     }
 
+    /* One pass folds the whole backlog: each tier reads the rows the previous one wrote. */
+    fprintf(stderr, "migrate: consolidating tiers\n");
+    int consolidate_result =
+        migrate_exec(minimoni_exec, db_path, sql, NULL, NULL, 0, "consolidate the tiers");
     free(sql);
+
+    if (consolidate_result != 0)
+        return 2;
 
     /* VACUUM returns to the filesystem the pages the consolidation freed. It cannot run inside a
      * transaction. */
     fprintf(stderr, "migrate: VACUUM\n");
-    int result =
+    int vacuum_result =
         migrate_exec(minimoni_exec, db_path, "VACUUM", NULL, NULL, 0, "compact the database");
 
-    return result == 0 ? 0 : 2;
+    return vacuum_result == 0 ? 0 : 2;
 }

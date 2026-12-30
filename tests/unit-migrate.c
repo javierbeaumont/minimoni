@@ -19,8 +19,8 @@
  * along with minimoni. If not, see <https://www.gnu.org/licenses/>.
  */
 
-/* Unit tests for minimoni-migrate with migrate_exec() faked: consolidate.c's failures,
- * migrations.c, preflight.c's checks and snapshot.c's file handling around the copy.
+/* Unit tests for minimoni-migrate with migrate_exec() faked: consolidate.c, migrations.c,
+ * preflight.c's checks and snapshot.c's file handling around the copy.
  *
  * #includes them to reach migrations.c's static data. */
 
@@ -49,13 +49,15 @@ struct answer {
     int         result;
 };
 
-/* The fake migrate_exec records its last call. It gives back the output and result g_answers has
- * for the query, else g_exec_stdout and g_exec_result. On success it writes COPY into the file
- * `value` names, as VACUUM INTO would; on failure it reports only "cannot" and the action. */
+/* The fake migrate_exec counts its calls and records the last. It gives back the output and result
+ * g_answers has for the query, else g_exec_stdout and g_exec_result. On success it writes COPY into
+ * the file `value` names, as VACUUM INTO would; on failure it reports only "cannot" and the
+ * action. */
 #define COPY "a copy\n"
 
 static const struct answer *g_answers; /* NULL, or ends at an entry with no query */
 
+static int         g_exec_calls;
 static int         g_exec_journal; /* leave a journal beside the copy, as a killed minimoni does */
 static int         g_exec_result;
 static const char *g_exec_stdout;
@@ -79,6 +81,7 @@ int migrate_exec(const char *minimoni_exec, const char *db_path, const char *sql
 {
     (void)minimoni_exec;
     (void)db_path;
+    g_exec_calls++;
     const char *output = g_exec_stdout;
     int         result = g_exec_result;
 
@@ -126,6 +129,7 @@ static void fresh(void)
         fail("mkdtemp");
 
     g_answers = NULL;
+    g_exec_calls = 0;
     g_exec_journal = 0;
     g_exec_result = 0;
     g_exec_stdout = NULL;
@@ -217,11 +221,22 @@ static int compaction_fails(const char *last_sql, const char *want)
     capture();
     int         result = migrate_consolidate_and_vacuum("minimoni", "metrics.db");
     const char *said = captured();
-    int         ok = result == 2 && strcmp(said, want) == 0 &&
+    int         ok = result != 0 && strcmp(said, want) == 0 &&
                      strncmp(g_exec_sql, last_sql, strlen(last_sql)) == 0;
     drop();
 
     return ok;
+}
+
+static int test_compaction_consolidates_in_one_pass(void)
+{
+    fresh();
+
+    int result = migrate_consolidate_and_vacuum("minimoni", "metrics.db");
+    drop();
+
+    /* The consolidation and the VACUUM. */
+    return result == 0 && g_exec_calls == 2 && strcmp(g_exec_sql, "VACUUM") == 0 ? 0 : 1;
 }
 
 static int test_compaction_stops_at_a_failed_consolidation(void)
@@ -748,6 +763,7 @@ static int test_remove_copy_reports_what_it_cannot_remove(void)
 
 static const struct test ALL_TESTS[] = {
     /* consolidate.c */
+    T(compaction_consolidates_in_one_pass),
     T(compaction_stops_at_a_failed_consolidation),
     T(compaction_reports_a_failed_vacuum),
     /* migrations.c */

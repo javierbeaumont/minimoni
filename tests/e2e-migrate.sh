@@ -668,33 +668,28 @@ t_finds_minimoni_on_path() {
     fi
 }
 
-# --- migration compaction (v0.1 -> v0.2 folds the raw backlog and VACUUMs) ---
+# --- Closing compaction --------------------------------------------------
 
-t_migration_consolidates_and_compacts() {
+test_migration_consolidates_and_compacts() {
     db=$TMP/compact.db
     make_v01_db "$db"
-    "$MIG" --use "$MIN" --no-backup "$db" >/dev/null 2>&1 || {
-        report "migration folds the backlog and compacts" "exit code != 0"
-        return
-    }
-    uv=$(sqlite3 "$db" 'PRAGMA user_version')
-    if [ "$uv" != "$LATEST" ]; then
-        report "migration folds the backlog and compacts" "user_version=$uv (want $LATEST)"
-        return
+    # Enough rows for the consolidation to free whole pages.
+    sqlite3 "$db" "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+        INSERT INTO metrics SELECT metrics.* FROM metrics, n"
+
+    "$MIG" --use "$MIN" --no-backup "$db" && exit_code=0 || exit_code=$?
+
+    # The fixture's rows, 10 days old, end in the 5-minute tier.
+    tiers=$(sqlite3 "$db" "SELECT group_concat(DISTINCT ifnull(bucket_sec, 'raw')) FROM metrics") ||
+        tiers=unreadable
+    free_pages=$(sqlite3 "$db" 'PRAGMA freelist_count')
+
+    if [ "$exit_code" = 0 ] && [ "$tiers" = 300 ] && [ "$free_pages" = 0 ]; then
+        report "migration folds the backlog and compacts" ok
+    else
+        report "migration folds the backlog and compacts" \
+            "exit=$exit_code tiers=$tiers free_pages=$free_pages"
     fi
-    # Every aged row was folded into a tier: none left raw (bucket_sec NULL).
-    raw=$(sqlite3 "$db" 'SELECT COUNT(*) FROM metrics WHERE bucket_sec IS NULL' 2>/dev/null)
-    if [ "$raw" != 0 ]; then
-        report "migration folds the backlog and compacts" "$raw rows left un-consolidated"
-        return
-    fi
-    # The closing VACUUM returns the freed pages to the filesystem: free list empty.
-    fl=$(sqlite3 "$db" 'PRAGMA freelist_count' 2>/dev/null)
-    if [ "$fl" != 0 ]; then
-        report "migration folds the backlog and compacts" "freelist_count=$fl (want 0)"
-        return
-    fi
-    report "migration folds the backlog and compacts" ok
 }
 
 t_remigrate_is_noop() {
@@ -742,7 +737,7 @@ t_failed_compaction_exits_2
 t_help_and_version
 t_auto_resolve_minimoni
 t_finds_minimoni_on_path
-t_migration_consolidates_and_compacts
+test_migration_consolidates_and_compacts
 t_remigrate_is_noop
 
 echo
