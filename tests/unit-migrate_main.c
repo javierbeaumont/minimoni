@@ -58,6 +58,7 @@ static pid_t fake_getpid(void) { return 7; }
 #undef main
 
 static char g_calls[512]; /* every call given a database, in order, each path without g_dir */
+static int  g_compact_result;
 static char g_dir[64];
 static int  g_snapshot_result;
 static int  g_verify_result;
@@ -101,7 +102,7 @@ int migrate_consolidate_and_vacuum(const char *minimoni_exec, const char *db_pat
 {
     record(minimoni_exec, "compact", db_path);
 
-    return 0;
+    return g_compact_result;
 }
 
 int migrate_exec(const char *minimoni_exec, const char *db_path, const char *sql, const char *value,
@@ -174,6 +175,7 @@ static void fresh(void)
     fclose(db);
 
     g_calls[0] = '\0';
+    g_compact_result = 0;
     g_snapshot_result = 0;
     g_verify_result = 0;
     g_version = 0;
@@ -557,6 +559,20 @@ static int test_runs_no_step_when_the_copy_fails(void)
     return refused && blocked ? 0 : 1;
 }
 
+/* A failed compaction may return any nonzero value. */
+static int test_exits_2_when_the_closing_compaction_fails(void)
+{
+    fresh();
+    g_compact_result = 1;
+    int exit_code = migrate(0, 0);
+
+    int ok = exit_code == 2 && strstr(g_calls, "step 3 metrics.db\ncompact metrics.db\n") &&
+             !strstr(g_stderr_text, "migrate: success");
+    drop();
+
+    return ok ? 0 : 1;
+}
+
 /* --- Tests: main --- */
 
 static int test_dry_run_accepts_force_or_no_backup(void)
@@ -615,6 +631,22 @@ static int refuses_the_arguments(int count, char **arguments, const char *reason
     return ok;
 }
 
+/* An empty path is what a script passes when its variable is unset. */
+static int test_refuses_a_missing_or_empty_path(void)
+{
+    char *no_db_path[] = {"minimoni-migrate", NULL};
+    char *empty_db_path[] = {"minimoni-migrate", "--dry-run", "", NULL};
+    char *no_use[] = {"minimoni-migrate", "--use", NULL};
+    char *empty_use[] = {"minimoni-migrate", "--use", "", "metrics.db", NULL};
+
+    int ok = refuses_the_arguments(1, no_db_path, "migrate: <db_path> required\n") &&
+             refuses_the_arguments(3, empty_db_path, "migrate: <db_path> required\n") &&
+             refuses_the_arguments(2, no_use, "migrate: --use requires PATH\n") &&
+             refuses_the_arguments(4, empty_use, "migrate: --use requires PATH\n");
+
+    return ok ? 0 : 1;
+}
+
 static int test_refuses_a_path_longer_than_255_bytes(void)
 {
     char longest[256];
@@ -640,6 +672,16 @@ static int test_refuses_a_path_longer_than_255_bytes(void)
     return ok ? 0 : 1;
 }
 
+static int test_refuses_force_without_a_backup(void)
+{
+    char *arguments[] = {"minimoni-migrate", "--force", "--no-backup", "metrics.db", NULL};
+
+    return refuses_the_arguments(4, arguments,
+                                 "migrate: --force cannot be combined with --no-backup")
+               ? 0
+               : 1;
+}
+
 /* --- Runner --- */
 
 static const struct test ALL_TESTS[] = {
@@ -658,9 +700,12 @@ static const struct test ALL_TESTS[] = {
     T(force_skips_the_fingerprint_check),
     T(names_the_copies_of_the_longest_path),
     T(runs_no_step_when_the_copy_fails),
+    T(exits_2_when_the_closing_compaction_fails),
     /* main */
     T(dry_run_accepts_force_or_no_backup),
+    T(refuses_a_missing_or_empty_path),
     T(refuses_a_path_longer_than_255_bytes),
+    T(refuses_force_without_a_backup),
 };
 
 int main(void) { return run_tests(ALL_TESTS, sizeof(ALL_TESTS) / sizeof(ALL_TESTS[0])); }

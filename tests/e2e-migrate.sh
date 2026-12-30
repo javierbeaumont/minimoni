@@ -670,34 +670,18 @@ t_dry_run_blocked_structural() {
 
 # --- --force (skip the structural fingerprint for a reviewed schema) -----
 
-t_force_migrates_past_fingerprint() {
-    # A genuine structural divergence (extra column) is refused by default,
-    # but --force migrates it anyway. user_version becomes 1.
+test_force_migrates_past_fingerprint() {
     db=$TMP/force.db
     make_extra_col_db "$db"
-    "$MIG" --use "$MIN" "$db" >/dev/null 2>&1 && rc=0 || rc=$?
-    if [ "$rc" -ne 1 ]; then
-        report "--force migrates past fingerprint" "expected refuse without --force (got $rc)"
-        return
-    fi
-    "$MIG" --use "$MIN" --force "$db" >/dev/null 2>&1 || {
-        report "--force migrates past fingerprint" "--force run failed"
-        return
-    }
-    uv=$(sqlite3 "$db" 'PRAGMA user_version')
-    if [ "$uv" = "$LATEST" ]; then
+
+    "$MIG" --use "$MIN" --force "$db" && exit_code=0 || exit_code=$?
+    version=$(sqlite3 "$db" 'PRAGMA user_version')
+
+    if [ "$exit_code" = 0 ] && [ "$version" = "$LATEST" ]; then
         report "--force migrates past fingerprint" ok
     else
-        report "--force migrates past fingerprint" "user_version=$uv (want $LATEST)"
+        report "--force migrates past fingerprint" "exit=$exit_code user_version=$version"
     fi
-}
-
-t_force_rejects_no_backup() {
-    # --force mandates a backup; combining it with --no-backup is an error.
-    db=$TMP/force-nobk.db
-    make_v01_db "$db"
-    "$MIG" --use "$MIN" --force --no-backup "$db" >/dev/null 2>&1 && rc=0 || rc=$?
-    expect_rc "--force rejects --no-backup" "$rc" 1
 }
 
 # --- Exit 2: a step fails once the checks have passed ---------------------
@@ -869,8 +853,7 @@ t_dry_run_up_to_date
 t_dry_run_absent
 t_dry_run_blocked_corrupt
 t_dry_run_blocked_structural
-t_force_migrates_past_fingerprint
-t_force_rejects_no_backup
+test_force_migrates_past_fingerprint
 t_failed_step_exits_2
 t_failed_compaction_exits_2
 t_help_and_version

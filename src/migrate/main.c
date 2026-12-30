@@ -110,8 +110,8 @@ static void remove_db_with_sidecars(const char *path)
     unlink(sidecar);
 }
 
-/* Run the migration chain and return the exit code. A dry run rehearses the steps on a throwaway
- * copy beside db_path: on its filesystem, unless db_path is a symlink to another. */
+/* Run the migration chain and return the exit code --help documents. A dry run rehearses the steps
+ * on a throwaway copy beside db_path: on its filesystem, unless db_path is a symlink to another. */
 static int do_migrate(const char *minimoni_exec, const char *db_path, int do_backup, int dry_run,
                       int force)
 {
@@ -260,10 +260,8 @@ static int do_migrate(const char *minimoni_exec, const char *db_path, int do_bac
 
     /* A v0.1 database holds only raw rows: minimoni's first consolidation would delete the old ones
      * and leave the freed pages in the file. */
-    int compact_result = migrate_consolidate_and_vacuum(minimoni_exec, db_path);
-
-    if (compact_result != 0)
-        return compact_result;
+    if (migrate_consolidate_and_vacuum(minimoni_exec, db_path) != 0)
+        return 2;
 
     fprintf(stderr, "migrate: success, database at user_version=%d\n", current);
 
@@ -309,7 +307,7 @@ int main(int argc, char **argv)
         }
 
         if (strcmp(argv[i], "--use") == 0) {
-            if (i + 1 >= argc) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
                 fprintf(stderr, "migrate: --use requires PATH\n");
                 return 1;
             }
@@ -335,7 +333,7 @@ int main(int argc, char **argv)
         db_path = argv[i];
     }
 
-    if (!db_path) {
+    if (!db_path || db_path[0] == '\0') {
         fprintf(stderr, "migrate: <db_path> required\n");
         usage(argv[0]);
 
