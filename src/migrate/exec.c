@@ -157,11 +157,18 @@ int migrate_exec(const char *minimoni_exec, const char *db_path, const char *sql
     }
 
     if (pid == 0) {
+        /* Stdout first: when migrate starts with 2 closed, stdout_pipe's write end can be 2, while
+         * stderr_pipe, opened later, never gets 1. */
         dup2(stdout_pipe[1], STDOUT_FILENO);
         dup2(stderr_pipe[1], STDERR_FILENO);
-        close_pipe(stdout_pipe);
-        close_pipe(stderr_pipe);
-        close(exec_pipe[0]);
+
+        /* An end numbered 1 or 2 is by now the child's stdout or stderr. */
+        int ends[] = {stdout_pipe[0], stdout_pipe[1], stderr_pipe[0], stderr_pipe[1], exec_pipe[0]};
+
+        for (size_t i = 0; i < sizeof(ends) / sizeof(ends[0]); i++) {
+            if (ends[i] != STDOUT_FILENO && ends[i] != STDERR_FILENO)
+                close(ends[i]);
+        }
 
         char *argv[7];
         int   argc = 0;

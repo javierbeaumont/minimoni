@@ -40,6 +40,9 @@
 
 static char g_child[64];
 
+/* Where hung() writes: a copy of stderr, since a test closes 2. */
+static int g_stderr = -1;
+
 /* Write the shell script migrate_exec runs in minimoni's place. Returns 0, or -1. */
 static int write_child(const char *body)
 {
@@ -52,13 +55,15 @@ static int write_child(const char *body)
     return chmod(g_child, 0700);
 }
 
-/* This process's open descriptors below 64, as a bit set. */
-static uint64_t open_fds(void)
+/* This process's descriptors below 64 that survive exec, as a bit set. */
+static uint64_t inheritable_fds(void)
 {
     uint64_t fds = 0;
 
     for (int fd = 0; fd < 64; fd++) {
-        if (fcntl(fd, F_GETFD) >= 0)
+        int flags = fcntl(fd, F_GETFD);
+
+        if (flags >= 0 && !(flags & FD_CLOEXEC))
             fds |= UINT64_C(1) << fd;
     }
 
@@ -66,11 +71,11 @@ static uint64_t open_fds(void)
 }
 
 /* A hang ends the run with a reason. */
-static void hung(int sig)
+static void hung(int signal_number)
 {
-    (void)sig;
+    (void)signal_number;
     static const char msg[] = "  migrate_exec did not return within 20 s\n";
-    write(STDERR_FILENO, msg, sizeof(msg) - 1);
+    write(g_stderr, msg, sizeof(msg) - 1);
     _exit(1);
 }
 
@@ -108,17 +113,19 @@ static int test_reads_the_stdout_it_drops(void)
     return result == 1 && stderr_text[0] == '\0' ? 0 : 1;
 }
 
-/* The program holds only this process's descriptors and the lowest free one, which ls opens to list
- * them. */
-static int test_leaks_no_pipe_end_to_the_program(void)
+/* Returns 0 if the program's stderr is captured and its descriptors below 64 are this process's
+ * inheritable ones, the pipes on 1 and 2, and the lowest free one, which ls opens to list them. */
+static int check_program_fds(void)
 {
-    if (write_child("exec ls /proc/self/fd") != 0)
+    if (write_child("echo oops >&2\nexec ls /proc/self/fd") != 0)
         return 1;
 
-    char     stdout_text[4096];
-    char     stderr_text[STDERR_SIZE];
-    uint64_t want = open_fds();
+    uint64_t want =
+        inheritable_fds() | (UINT64_C(1) << STDOUT_FILENO) | (UINT64_C(1) << STDERR_FILENO);
     want |= want + 1;
+
+    char stdout_text[4096];
+    char stderr_text[STDERR_SIZE];
     alarm(20);
     int result = migrate_exec(g_child, "db", "SELECT 1", NULL, stdout_text, sizeof(stdout_text),
                               stderr_text);
@@ -136,7 +143,45 @@ static int test_leaks_no_pipe_end_to_the_program(void)
             seen |= UINT64_C(1) << fd;
     }
 
-    return result == 0 && seen == want ? 0 : 1;
+    return result == 0 && seen == want && strcmp(stderr_text, "oops\n") == 0 ? 0 : 1;
+}
+
+/* With descriptors 0 to 2 open or closed in every combination: pipe() hands out the closed ones. */
+static int test_gives_the_program_only_its_pipe_ends(void)
+{
+    int saved[3];
+    int failed = 0;
+
+    for (int fd = 0; fd < 3; fd++) {
+        saved[fd] = fcntl(fd, F_DUPFD_CLOEXEC, 10);
+
+        if (saved[fd] < 0) {
+            printf("descriptor %d not saved: %s\n", fd, strerror(errno));
+            return 1;
+        }
+    }
+
+    for (int closed = 0; closed < 8 && !failed; closed++) {
+        for (int fd = 0; fd < 3; fd++) {
+            if (closed & (1 << fd))
+                close(fd);
+        }
+
+        failed = check_program_fds();
+
+        for (int fd = 0; fd < 3; fd++) {
+            if (closed & (1 << fd))
+                dup2(saved[fd], fd);
+        }
+
+        if (failed)
+            printf("closed descriptors, as a bit set: %d. ", closed);
+    }
+
+    for (int fd = 0; fd < 3; fd++)
+        close(saved[fd]);
+
+    return failed;
 }
 
 /* A child that outlived its failed exec would print the rest of this suite into stdout_text. */
@@ -214,7 +259,7 @@ static int test_reports_the_signal_that_killed_the_child(void)
 static const struct test ALL_TESTS[] = {
     T(reads_both_pipes_at_once),
     T(reads_the_stdout_it_drops),
-    T(leaks_no_pipe_end_to_the_program),
+    T(gives_the_program_only_its_pipe_ends),
     T(reports_why_exec_failed),
     T(returns_127_from_a_program_that_ran),
     T(reports_why_waitpid_failed),
@@ -224,10 +269,15 @@ static const struct test ALL_TESTS[] = {
 int main(void)
 {
     snprintf(g_child, sizeof(g_child), "/tmp/minimoni-int-migrate-%d.sh", getpid());
+    g_stderr = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 10);
+
+    if (g_stderr < 0)
+        fail("stderr not saved");
+
     signal(SIGALRM, hung);
 
-    int rc = run_tests(ALL_TESTS, sizeof(ALL_TESTS) / sizeof(ALL_TESTS[0]));
+    int result = run_tests(ALL_TESTS, sizeof(ALL_TESTS) / sizeof(ALL_TESTS[0]));
     unlink(g_child);
 
-    return rc;
+    return result;
 }
