@@ -60,6 +60,11 @@ static int remove_sidecars(const char *path)
     return 0;
 }
 
+int migrate_remove_copy(const char *path)
+{
+    return remove_file(path) == 0 ? remove_sidecars(path) : -1;
+}
+
 int migrate_snapshot(const char *minimoni_exec, const char *src_path, const char *dst_path)
 {
     /* The copy is written under a temporary name and renamed over dst only once complete, so a
@@ -67,7 +72,7 @@ int migrate_snapshot(const char *minimoni_exec, const char *src_path, const char
     char partial[COPY_PATH_SIZE];
     snprintf(partial, sizeof(partial), "%s.tmp", dst_path);
 
-    if (remove_file(partial) != 0 || remove_sidecars(partial) != 0)
+    if (migrate_remove_copy(partial) != 0)
         return 1;
 
     /* Created here to give the copy mode 0600; VACUUM INTO fills an empty file like a new one. */
@@ -88,7 +93,7 @@ int migrate_snapshot(const char *minimoni_exec, const char *src_path, const char
         fprintf(stderr, "migrate: copying '%s' to '%s' failed (db exec rc=%d)\n", src_path, partial,
                 result);
         fputs(stderr_text, stderr);
-        unlink(partial);
+        migrate_remove_copy(partial);
 
         return 1;
     }

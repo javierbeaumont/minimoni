@@ -19,7 +19,7 @@
  * along with minimoni. If not, see <https://www.gnu.org/licenses/>.
  */
 
-/* Unit tests for src/migrate/main.c, with access(), getpid() and every module it calls faked. */
+/* Unit tests for src/migrate/main.c, with access() and every module it calls faked. */
 
 #define _XOPEN_SOURCE 700
 
@@ -48,11 +48,8 @@ static int fake_access(const char *path, int mode)
     return access(path, mode);
 }
 
-static pid_t fake_getpid(void) { return 7; }
-
 #define MINIMONI_VERSION "test"
 #define access fake_access
-#define getpid fake_getpid
 #define main migrate_main
 #include "../src/migrate/main.c"
 #undef main
@@ -60,6 +57,7 @@ static pid_t fake_getpid(void) { return 7; }
 static char g_calls[512]; /* every call given a database, in order, each path without g_dir */
 static int  g_compact_result;
 static char g_dir[64];
+static int  g_removals_to_failure; /* which removal fails, 1 being the next; 0 for none */
 static int  g_snapshot_result;
 static int  g_verify_result;
 static int  g_version; /* the user_version preflight reports */
@@ -127,6 +125,13 @@ int migrate_preflight(const char *minimoni_exec, const char *db_path, int *out_v
     return 0;
 }
 
+int migrate_remove_copy(const char *path)
+{
+    record("minimoni", "remove", path);
+
+    return --g_removals_to_failure == 0 ? -1 : 0;
+}
+
 int migrate_snapshot(const char *minimoni_exec, const char *src_path, const char *dst_path)
 {
     record(minimoni_exec, "snapshot", src_path);
@@ -176,6 +181,7 @@ static void fresh(void)
 
     g_calls[0] = '\0';
     g_compact_result = 0;
+    g_removals_to_failure = 0;
     g_snapshot_result = 0;
     g_verify_result = 0;
     g_version = 0;
@@ -505,13 +511,36 @@ static int test_force_skips_the_fingerprint_check(void)
     return ok ? 0 : 1;
 }
 
+/* On an up-to-date database, do_migrate given `minimoni_exec` prints `line`. */
+static int says_it_runs(const char *minimoni_exec, const char *line)
+{
+    fresh();
+    g_version = 3;
+    capture();
+    int exit_code = do_migrate(minimoni_exec, g_db, 1, 0, 0);
+    captured();
+
+    int ok = exit_code == 0 && strstr(g_stderr_text, line);
+    drop();
+
+    return ok;
+}
+
+static int test_says_which_minimoni_runs(void)
+{
+    int ok = says_it_runs("minimoni", "migrate: running minimoni from $PATH\n") &&
+             says_it_runs("./minimoni", "migrate: running ./minimoni\n");
+
+    return ok ? 0 : 1;
+}
+
 static int test_names_the_copies_of_the_longest_path(void)
 {
     static const char *const CALLS[2] = {
         "preflight metrics.db\nverify metrics.db\nsnapshot metrics.db\n"
         "to metrics.db.backup-pre-migrate-v0\n",
-        "preflight metrics.db\nverify metrics.db\nsnapshot metrics.db\n"
-        "to metrics.db.dry-run-7\n"};
+        "preflight metrics.db\nverify metrics.db\nremove metrics.db.dry-run\n"
+        "snapshot metrics.db\nto metrics.db.dry-run\n"};
     int ok = 1;
 
     for (int dry_run = 0; dry_run <= 1; dry_run++) {
@@ -551,12 +580,43 @@ static int test_runs_no_step_when_the_copy_fails(void)
     int blocked = dry_run_exit_code == 1 && strcmp(g_stdout_text, "status: blocked\n") == 0 &&
                   strcmp(g_calls, "preflight metrics.db\n"
                                   "verify metrics.db\n"
+                                  "remove metrics.db.dry-run\n"
                                   "snapshot metrics.db\n"
-                                  "to metrics.db.dry-run-7\n") == 0 &&
+                                  "to metrics.db.dry-run\n") == 0 &&
                   strstr(g_stderr_text, "migrate: dry-run copy failed\n");
     drop();
 
     return refused && blocked ? 0 : 1;
+}
+
+static int test_makes_no_copy_when_an_old_one_stays(void)
+{
+    fresh();
+    g_removals_to_failure = 1;
+    int exit_code = migrate(1, 0);
+
+    int ok = exit_code == 1 && strcmp(g_stdout_text, "status: blocked\n") == 0 &&
+             strcmp(g_calls, "preflight metrics.db\n"
+                             "verify metrics.db\n"
+                             "remove metrics.db.dry-run\n") == 0 &&
+             strstr(g_stderr_text, "migrate: dry-run copy failed\n");
+    drop();
+
+    return ok ? 0 : 1;
+}
+
+/* The rehearsal passed, and migrate_remove_copy reports why the copy stays. */
+static int test_dry_run_passes_when_its_copy_stays(void)
+{
+    fresh();
+    g_removals_to_failure = 2;
+    int exit_code = migrate(1, 0);
+
+    int ok = exit_code == 0 && strcmp(g_stdout_text, "status: migration-pending\n") == 0 &&
+             strstr(g_calls, "step 3 metrics.db.dry-run\nremove metrics.db.dry-run\n");
+    drop();
+
+    return ok ? 0 : 1;
 }
 
 /* A failed compaction may return any nonzero value. */
@@ -588,11 +648,13 @@ static int test_dry_run_accepts_force_or_no_backup(void)
     int force_taken = forced_exit_code == 0 && access(g_db, F_OK) == 0 &&
                       strcmp(g_stdout_text, "status: migration-pending\n") == 0 &&
                       strcmp(g_calls, "preflight metrics.db\n"
+                                      "remove metrics.db.dry-run\n"
                                       "snapshot metrics.db\n"
-                                      "to metrics.db.dry-run-7\n"
-                                      "step 1 metrics.db.dry-run-7\n"
-                                      "step 2 metrics.db.dry-run-7\n"
-                                      "step 3 metrics.db.dry-run-7\n") == 0;
+                                      "to metrics.db.dry-run\n"
+                                      "step 1 metrics.db.dry-run\n"
+                                      "step 2 metrics.db.dry-run\n"
+                                      "step 3 metrics.db.dry-run\n"
+                                      "remove metrics.db.dry-run\n") == 0;
     drop();
 
     fresh();
@@ -606,11 +668,13 @@ static int test_dry_run_accepts_force_or_no_backup(void)
                           strcmp(g_stdout_text, "status: migration-pending\n") == 0 &&
                           strcmp(g_calls, "preflight metrics.db\n"
                                           "verify metrics.db\n"
+                                          "remove metrics.db.dry-run\n"
                                           "snapshot metrics.db\n"
-                                          "to metrics.db.dry-run-7\n"
-                                          "step 1 metrics.db.dry-run-7\n"
-                                          "step 2 metrics.db.dry-run-7\n"
-                                          "step 3 metrics.db.dry-run-7\n") == 0;
+                                          "to metrics.db.dry-run\n"
+                                          "step 1 metrics.db.dry-run\n"
+                                          "step 2 metrics.db.dry-run\n"
+                                          "step 3 metrics.db.dry-run\n"
+                                          "remove metrics.db.dry-run\n") == 0;
     drop();
 
     return force_taken && no_backup_taken ? 0 : 1;
@@ -698,8 +762,11 @@ static const struct test ALL_TESTS[] = {
     T(refuses_when_the_fingerprint_check_fails),
     T(migrates_from_a_version_without_a_check),
     T(force_skips_the_fingerprint_check),
+    T(says_which_minimoni_runs),
     T(names_the_copies_of_the_longest_path),
     T(runs_no_step_when_the_copy_fails),
+    T(makes_no_copy_when_an_old_one_stays),
+    T(dry_run_passes_when_its_copy_stays),
     T(exits_2_when_the_closing_compaction_fails),
     /* main */
     T(dry_run_accepts_force_or_no_backup),

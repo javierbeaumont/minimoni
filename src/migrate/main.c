@@ -30,7 +30,6 @@
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -98,18 +97,6 @@ static const char *resolve_minimoni_exec(const char *argv0, const char *use_path
     return "minimoni";
 }
 
-/* Remove a dry run's copy and its -wal and -shm. */
-static void remove_db_with_sidecars(const char *path)
-{
-    char sidecar[COPY_PATH_SIZE + sizeof("-wal")];
-
-    unlink(path);
-    snprintf(sidecar, sizeof(sidecar), "%s-wal", path);
-    unlink(sidecar);
-    snprintf(sidecar, sizeof(sidecar), "%s-shm", path);
-    unlink(sidecar);
-}
-
 /* Run the migration chain and return the exit code --help documents. A dry run rehearses the steps
  * on a throwaway copy beside db_path: on its filesystem, unless db_path is a symlink to another. */
 static int do_migrate(const char *minimoni_exec, const char *db_path, int do_backup, int dry_run,
@@ -124,6 +111,9 @@ static int do_migrate(const char *minimoni_exec, const char *db_path, int do_bac
 
         return 0;
     }
+
+    fprintf(stderr, "migrate: running %s%s\n", minimoni_exec,
+            strchr(minimoni_exec, '/') ? "" : " from $PATH");
 
     int current = -1;
 
@@ -175,11 +165,12 @@ static int do_migrate(const char *minimoni_exec, const char *db_path, int do_bac
     char        dry_path[COPY_PATH_SIZE];
 
     if (dry_run) {
-        snprintf(dry_path, sizeof(dry_path), "%s.dry-run-%d", db_path, (int)getpid());
-        remove_db_with_sidecars(dry_path); /* clear any stale leftover */
+        snprintf(dry_path, sizeof(dry_path), "%s.dry-run", db_path);
         fprintf(stderr, "migrate: dry-run, rehearsing on copy %s\n", dry_path);
 
-        if (migrate_snapshot(minimoni_exec, db_path, dry_path) != 0) {
+        /* An interrupted dry run leaves its copy, whose space this one may need. */
+        if (migrate_remove_copy(dry_path) != 0 ||
+            migrate_snapshot(minimoni_exec, db_path, dry_path) != 0) {
             fprintf(stderr, "migrate: dry-run copy failed\n");
             printf("status: blocked\n");
 
@@ -240,7 +231,7 @@ static int do_migrate(const char *minimoni_exec, const char *db_path, int do_bac
     }
 
     if (dry_run) {
-        remove_db_with_sidecars(dry_path);
+        migrate_remove_copy(dry_path);
 
         if (exit_code == 0) {
             fprintf(stderr, "migrate: dry-run OK, no changes written to %s\n", db_path);

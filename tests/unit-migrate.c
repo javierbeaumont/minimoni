@@ -55,6 +55,7 @@ struct answer {
 
 static const struct answer *g_answers; /* NULL, or ends at an entry with no query */
 
+static int         g_exec_journal; /* leave a journal beside the copy, as a killed minimoni does */
 static int         g_exec_result;
 static const char *g_exec_stdout;
 static const char *g_exec_stderr;
@@ -102,6 +103,12 @@ int migrate_exec(const char *minimoni_exec, const char *db_path, const char *sql
     if (result == 0 && value)
         write_text(value, COPY);
 
+    if (g_exec_journal) {
+        char journal[COPY_PATH_SIZE + 8];
+        snprintf(journal, sizeof(journal), "%s-journal", value);
+        write_text(journal, "leftover");
+    }
+
     return result;
 }
 
@@ -118,6 +125,7 @@ static void fresh(void)
         fail("mkdtemp");
 
     g_answers = NULL;
+    g_exec_journal = 0;
     g_exec_result = 0;
     g_exec_stdout = NULL;
     g_exec_stderr = NULL;
@@ -607,14 +615,48 @@ static int test_snapshot_failed_copy_keeps_the_earlier_backup(void)
     fresh();
     char dst[128];
     char temporary[160];
+    char journal[180];
+    char want[256];
     in_dir(dst, sizeof(dst), "db.backup");
     snprintf(temporary, sizeof(temporary), "%s.tmp", dst);
+    snprintf(journal, sizeof(journal), "%s-journal", temporary);
     write_text(dst, "earlier");
+    snprintf(want, sizeof(want),
+             "migrate: copying 'db' to '%s' failed (db exec rc=1)\nthe reason\n", temporary);
+    g_exec_journal = 1;
     g_exec_result = 1;
+    g_exec_stderr = "the reason\n";
 
-    int ok = migrate_snapshot("minimoni", "db", dst) != 0 && has_text(dst, "earlier") &&
-             !exists(temporary);
+    capture();
+    int result = migrate_snapshot("minimoni", "db", dst);
+    int ok = strcmp(captured(), want) == 0 && result != 0 && has_text(dst, "earlier") &&
+             !exists(temporary) && !exists(journal);
     drop();
+
+    return ok ? 0 : 1;
+}
+
+/* A directory cannot be removed as a file. */
+static int test_snapshot_fails_when_a_journal_stays(void)
+{
+    const char *journals[] = {"db.backup-journal", "db.backup.tmp-journal"};
+    int         ok = 1;
+
+    for (size_t i = 0; i < sizeof(journals) / sizeof(journals[0]); i++) {
+        fresh();
+        char dst[128];
+        char temporary[160];
+        char directory[128];
+        in_dir(dst, sizeof(dst), "db.backup");
+        snprintf(temporary, sizeof(temporary), "%s.tmp", dst);
+        in_dir(directory, sizeof(directory), journals[i]);
+        write_text(dst, "earlier");
+        mkdir(directory, 0700);
+
+        ok = ok && migrate_snapshot("minimoni", "db", dst) != 0 && has_text(dst, "earlier") &&
+             !exists(temporary);
+        drop();
+    }
 
     return ok ? 0 : 1;
 }
@@ -655,6 +697,55 @@ static int test_snapshot_takes_the_longest_path(void)
     return ok ? 0 : 1;
 }
 
+static int test_remove_copy_leaves_no_file_behind(void)
+{
+    fresh();
+    const char *names[] = {"copy", "copy-journal", "copy-wal", "copy-shm"};
+    char        copy[128];
+    char        path[128];
+    in_dir(copy, sizeof(copy), "copy");
+
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        in_dir(path, sizeof(path), names[i]);
+        write_text(path, "leftover");
+    }
+
+    int ok = migrate_remove_copy(copy) == 0;
+
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        in_dir(path, sizeof(path), names[i]);
+        ok = ok && !exists(path);
+    }
+
+    drop();
+
+    return ok ? 0 : 1;
+}
+
+static int test_remove_copy_reports_what_it_cannot_remove(void)
+{
+    const char *names[] = {"copy", "copy-journal"};
+    int         ok = 1;
+
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        fresh();
+        char copy[128];
+        char directory[128];
+        char reason[192];
+        in_dir(copy, sizeof(copy), "copy");
+        in_dir(directory, sizeof(directory), names[i]);
+        mkdir(directory, 0700);
+        snprintf(reason, sizeof(reason), "migrate: cannot remove '%s': ", directory);
+
+        capture();
+        int result = migrate_remove_copy(copy);
+        ok = ok && strstr(captured(), reason) && result == -1 && exists(directory);
+        drop();
+    }
+
+    return ok ? 0 : 1;
+}
+
 /* --- Runner ------------------------------------------------------------- */
 
 static const struct test ALL_TESTS[] = {
@@ -686,8 +777,11 @@ static const struct test ALL_TESTS[] = {
     T(snapshot_removes_an_earlier_backups_leftovers),
     T(snapshot_clears_a_stale_temporary),
     T(snapshot_failed_copy_keeps_the_earlier_backup),
+    T(snapshot_fails_when_a_journal_stays),
     T(snapshot_onto_a_directory_fails),
     T(snapshot_takes_the_longest_path),
+    T(remove_copy_leaves_no_file_behind),
+    T(remove_copy_reports_what_it_cannot_remove),
 };
 
 int main(void)

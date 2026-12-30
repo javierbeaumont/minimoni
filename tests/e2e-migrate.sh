@@ -554,82 +554,43 @@ SQL
 
 # --- Dry-run (--dry-run rehearses on a throwaway copy) -------------------
 
-t_dry_run_pending_migration() {
-    # Canonical v0.1 DB with a pending migration. Dry-run must report
-    # migration-pending on stdout, exit 0, and leave the DB completely
-    # untouched: user_version still 0, no backup, no leftover temp file.
-    db=$TMP/dry-pending.db
-    make_v01_db "$db"
-    out=$("$MIG" --use "$MIN" --dry-run "$db" 2>/dev/null) && rc=0 || rc=$?
-    if [ "$rc" -ne 0 ]; then
-        report "dry-run reports migration-pending" "exit=$rc (want 0)"
-        return
-    fi
-    if [ "$out" != "status: migration-pending" ]; then
-        report "dry-run reports migration-pending" "stdout='$out'"
-        return
-    fi
-    uv=$(sqlite3 "$db" 'PRAGMA user_version')
-    if [ "$uv" != 0 ]; then
-        report "dry-run reports migration-pending" "DB mutated (uv=$uv)"
-        return
-    fi
-    if [ -f "$db.backup-pre-migrate-v0" ]; then
-        report "dry-run reports migration-pending" "left a backup behind"
-        return
-    fi
-    # No stray dry-run copy left in the directory.
-    leftovers=$(find "$TMP" -name 'dry-pending.db.dry-run-*' 2>/dev/null)
-    if [ -z "$leftovers" ]; then
-        report "dry-run reports migration-pending" ok
+# A dry run exits EXIT, prints `status: STATUS` and leaves DB as it was, with nothing beside it.
+check_dry_run() { # NAME DB EXIT STATUS
+    before=$(sha256sum "$2")
+
+    output=$("$MIG" --use "$MIN" --dry-run "$2") && exit_code=0 || exit_code=$?
+    after=$(sha256sum "$2") || after=gone
+    beside=$(find "$TMP" -name "${2##*/}?*")
+
+    if [ "$exit_code" = "$3" ] && [ "$output" = "status: $4" ] && [ "$after" = "$before" ] &&
+        [ -z "$beside" ]; then
+        report "$1" ok
     else
-        report "dry-run reports migration-pending" "left temp copy: $leftovers"
+        report "$1" "exit=$exit_code stdout='$output' before=$before after=$after beside=$beside"
     fi
 }
 
-t_dry_run_pending_alter_derived() {
-    # ALTER-derived migrates under the structural fingerprint, so a dry-run
-    # reports migration-pending (not blocked) and leaves the DB untouched.
-    db=$TMP/dry-alter.db
-    make_alter_derived_db "$db"
-    out=$("$MIG" --use "$MIN" --dry-run "$db" 2>/dev/null) && rc=0 || rc=$?
-    uv=$(sqlite3 "$db" 'PRAGMA user_version')
-    if [ "$rc" = 0 ] && [ "$out" = "status: migration-pending" ] && [ "$uv" = 0 ]; then
-        report "dry-run reports migration-pending on ALTER-derived" ok
-    else
-        report "dry-run reports migration-pending on ALTER-derived" "exit=$rc stdout='$out' uv=$uv"
-    fi
+test_dry_run_pending_migration() {
+    make_v01_db "$TMP/dry-pending.db"
+    check_dry_run "dry-run reports migration-pending" "$TMP/dry-pending.db" 0 migration-pending
 }
 
-t_dry_run_pending_v02() {
-    db=$TMP/dry-v02.db
-    make_v02_db "$db"
-
-    out=$("$MIG" --use "$MIN" --dry-run "$db" 2>/dev/null) && rc=0 || rc=$?
-    uv=$(sqlite3 "$db" 'PRAGMA user_version')
-
-    if [ "$rc" = 0 ] && [ "$out" = "status: migration-pending" ] && [ "$uv" = 1 ]; then
-        report "dry-run reports migration-pending on v0.2" ok
-    else
-        report "dry-run reports migration-pending on v0.2" "exit=$rc stdout='$out' uv=$uv"
-    fi
+test_dry_run_pending_alter_derived() {
+    make_alter_derived_db "$TMP/dry-alter.db"
+    check_dry_run "dry-run reports migration-pending on ALTER-derived" "$TMP/dry-alter.db" 0 \
+        migration-pending
 }
 
-t_dry_run_up_to_date() {
-    # Migrate a DB for real, then dry-run it again: should report up-to-date,
-    # exit 0.
-    db=$TMP/dry-current.db
-    make_v01_db "$db"
-    "$MIG" --use "$MIN" "$db" >/dev/null 2>&1 || {
-        report "dry-run reports up-to-date" "setup migration failed"
-        return
-    }
-    out=$("$MIG" --use "$MIN" --dry-run "$db" 2>/dev/null) && rc=0 || rc=$?
-    if [ "$rc" = 0 ] && [ "$out" = "status: up-to-date" ]; then
-        report "dry-run reports up-to-date" ok
-    else
-        report "dry-run reports up-to-date" "exit=$rc stdout='$out'"
-    fi
+test_dry_run_pending_v0_2() {
+    make_v02_db "$TMP/dry-v02.db"
+    check_dry_run "dry-run reports migration-pending on v0.2" "$TMP/dry-v02.db" 0 migration-pending
+}
+
+test_dry_run_up_to_date() {
+    make_v01_db "$TMP/dry-current.db"
+    "$MIG" --use "$MIN" --no-backup "$TMP/dry-current.db"
+
+    check_dry_run "dry-run reports up-to-date" "$TMP/dry-current.db" 0 up-to-date
 }
 
 t_dry_run_absent() {
@@ -642,30 +603,16 @@ t_dry_run_absent() {
     fi
 }
 
-t_dry_run_blocked_corrupt() {
-    db=$TMP/dry-corrupt.db
-    printf 'this is not a sqlite database, just garbage\n' > "$db"
-    out=$("$MIG" --use "$MIN" --dry-run "$db" 2>/dev/null) && rc=0 || rc=$?
-    if [ "$rc" = 1 ] && [ "$out" = "status: blocked" ]; then
-        report "dry-run reports blocked on corrupt DB" ok
-    else
-        report "dry-run reports blocked on corrupt DB" "exit=$rc stdout='$out'"
-    fi
+test_dry_run_blocked_corrupt() {
+    printf 'this is not a sqlite database, just garbage\n' >"$TMP/dry-corrupt.db"
+    check_dry_run "dry-run reports blocked on corrupt DB" "$TMP/dry-corrupt.db" 1 blocked
 }
 
-t_dry_run_blocked_structural() {
-    # dry-run on a genuine structural divergence (extra column): unlike the
-    # corrupt case, preflight passes and the fingerprint is what blocks. Must
-    # report blocked, exit 1, and leave the DB untouched.
-    db=$TMP/dry-structural.db
-    make_extra_col_db "$db"
-    out=$("$MIG" --use "$MIN" --dry-run "$db" 2>/dev/null) && rc=0 || rc=$?
-    uv=$(sqlite3 "$db" 'PRAGMA user_version')
-    if [ "$rc" = 1 ] && [ "$out" = "status: blocked" ] && [ "$uv" = 0 ]; then
-        report "dry-run reports blocked on structural divergence" ok
-    else
-        report "dry-run reports blocked on structural divergence" "exit=$rc stdout='$out' uv=$uv"
-    fi
+# Preflight passes and the fingerprint blocks.
+test_dry_run_blocked_structural() {
+    make_extra_col_db "$TMP/dry-structural.db"
+    check_dry_run "dry-run reports blocked on structural divergence" "$TMP/dry-structural.db" 1 \
+        blocked
 }
 
 # --- --force (skip the structural fingerprint for a reviewed schema) -----
@@ -846,13 +793,13 @@ t_fingerprint_refuses_missing_table
 t_refuses_unknown_user_version
 t_fingerprint_refuses_extra_column
 t_fingerprint_refuses_wrong_type
-t_dry_run_pending_migration
-t_dry_run_pending_alter_derived
-t_dry_run_pending_v02
-t_dry_run_up_to_date
+test_dry_run_pending_migration
+test_dry_run_pending_alter_derived
+test_dry_run_pending_v0_2
+test_dry_run_up_to_date
 t_dry_run_absent
-t_dry_run_blocked_corrupt
-t_dry_run_blocked_structural
+test_dry_run_blocked_corrupt
+test_dry_run_blocked_structural
 test_force_migrates_past_fingerprint
 t_failed_step_exits_2
 t_failed_compaction_exits_2
