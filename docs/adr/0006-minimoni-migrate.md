@@ -83,7 +83,7 @@ final step of each migration.
 `minimoni-migrate` runs four layers on every migration:
 
 1. **Preflight + version routing** (read-only). Confirms the file is a
-   minimoni database (application_id, integrity, the expected tables)
+   minimoni database (application_id, integrity, its `metrics` table)
    and routes on `user_version`: nothing to do if already current,
    refuse if it comes from a newer build or if no migration starts from
    it. The exact probes live in `preflight.c`.
@@ -108,20 +108,19 @@ final step of each migration.
 1x disk cost is unacceptable; it cannot be combined with `--force`, so
 forcing past the fingerprint always keeps the safety net.
 
-In a normal run, `minimoni-migrate` exits 0 only if the final
-`PRAGMA user_version` bump succeeded. (Dry-run has its own exit
-semantics; see below.)
+After its steps, a normal run consolidates the old rows and compacts the
+database. It exits 0 only if all of this succeeded, or if there is
+nothing to migrate. (Dry-run has its own exit semantics; see below.)
 
 ### Dry-run: rehearse before touching production
 
 `--dry-run` runs the read-only checks against the real database, then
-rehearses the migration on a throwaway copy beside the original (same
-filesystem, so disk-space conditions match). The original's data never
-changes and no snapshot is left behind. A machine-readable status line
-on stdout and a binary exit code (safe to migrate / would not apply)
-let a deployment step that has both new binaries verify an upgrade
-before swapping the daemon binary, which would crash-loop on an
-incompatible database.
+rehearses only the migration steps on a throwaway copy beside the
+original. The original's data never changes and no snapshot is left
+behind. A machine-readable status line on stdout and a binary exit code
+(safe to migrate / would not apply) let a deployment step that has both
+new binaries verify an upgrade before swapping the daemon binary, which
+would crash-loop on an incompatible database.
 
 ### Schema-mismatch recovery
 

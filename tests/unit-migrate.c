@@ -393,6 +393,20 @@ static const struct answer SOUND[NUM_CHECKS + 1] = {
     [USER_VERSION] = {"PRAGMA user_version", "2\n", 0},
 };
 
+static int test_preflight_passes_a_minimoni_database(void)
+{
+    fresh();
+    g_answers = SOUND;
+    int version = -1;
+    capture();
+    int result = migrate_preflight("minimoni", "metrics.db", &version);
+
+    int ok = captured()[0] == '\0' && result == 0 && version == 2;
+    drop();
+
+    return ok ? 0 : 1;
+}
+
 /* Preflight prints only `reason` and returns no version when the database is sound but for `check`,
  * which gives `output` and `result`. */
 static int preflight_refuses(enum check check, const char *output, int result, const char *reason)
@@ -425,6 +439,28 @@ static int test_preflight_refuses_a_damaged_database(void)
             INTEGRITY,
             "*** in database main ***\nTree 6 page 60: btreeInitPage() returns error code 11\n", 0,
             "migrate: cannot migrate a damaged database; minimoni reports 'Tree 6 page 60: btreeInitPage() returns error code 11'\n");
+
+    return ok ? 0 : 1;
+}
+
+static int test_preflight_refuses_another_applications_file(void)
+{
+    int ok =
+        preflight_refuses(
+            APPLICATION_ID, "0\n", 0,
+            "migrate: application_id=0 is not minimoni (expected 1836019305); refusing\n") &&
+        preflight_refuses(
+            APPLICATION_ID, "1836019306\n", 0,
+            "migrate: application_id=1836019306 is not minimoni (expected 1836019305); refusing\n");
+
+    return ok ? 0 : 1;
+}
+
+static int test_preflight_refuses_a_missing_timestamp_column(void)
+{
+    int ok = preflight_refuses(
+        TIMESTAMP, "0\n", 0,
+        "migrate: table 'metrics' or column 'timestamp' missing; this does not look like a minimoni database\n");
 
     return ok ? 0 : 1;
 }
@@ -725,7 +761,10 @@ static const struct test ALL_TESTS[] = {
     T(migrations_find_unknown),
     T(migrations_v0_script_bumps_user_version),
     /* preflight.c */
+    T(preflight_passes_a_minimoni_database),
     T(preflight_refuses_a_damaged_database),
+    T(preflight_refuses_another_applications_file),
+    T(preflight_refuses_a_missing_timestamp_column),
     T(preflight_refuses_when_a_query_fails),
     /* snapshot.c */
     T(snapshot_copies_through_a_temporary_file),

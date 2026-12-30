@@ -423,28 +423,9 @@ t_no_backup_flag() {
     fi
 }
 
-t_already_at_latest() {
-    db=$TMP/done.db
-    make_v01_db "$db"
-    "$MIG" --use "$MIN" "$db" >/dev/null 2>&1
-    "$MIG" --use "$MIN" "$db" >/dev/null 2>&1
-    rc=$?
-    expect_rc "re-run on migrated DB is no-op" "$rc" 0
-}
-
 # --- Refusals (ordered by the check that trips) --------------------------
 
-t_absent_db_is_nothing_to_do() {
-    out=$("$MIG" --use "$MIN" "$TMP/does-not-exist.db" 2>&1) && rc=0 || rc=$?
-
-    if [ "$rc" = 0 ] && printf '%s' "$out" | grep -qF "does not exist; nothing to migrate"; then
-        report "a database that does not exist is nothing to do" ok
-    else
-        report "a database that does not exist is nothing to do" "exit=$rc, $out"
-    fi
-}
-
-# Only a missing file is absent: any other path that cannot be opened still fails.
+# A path that cannot be opened is not taken for a missing file.
 t_unopenable_path_still_fails() {
     printf 'a file, not a directory\n' >"$TMP/not-a-dir"
 
@@ -452,36 +433,21 @@ t_unopenable_path_still_fails() {
     expect_rc "a path that cannot be opened still fails" "$rc" 1
 }
 
-t_refuses_corrupted_db() {
-    # Write garbage bytes that look nothing like a SQLite file. preflight's
-    # integrity_check must trip and refuse before any write happens.
+test_refuses_a_file_that_is_not_a_database() {
     db=$TMP/corrupt.db
     printf 'this is not a sqlite database, just garbage\n' > "$db"
-    "$MIG" --use "$MIN" "$db" >/dev/null 2>&1 && rc=0 || rc=$?
-    expect_rc "refuses corrupted DB" "$rc" 1
-}
+    want="cannot check the database for damage; minimoni reports 'file is not a database'"
 
-t_wrong_application_id() {
-    db=$TMP/wrong.db
-    sqlite3 "$db" "CREATE TABLE metrics (timestamp TEXT); PRAGMA application_id = 12345;"
-    if "$MIG" --use "$MIN" "$db" >/dev/null 2>&1; then
-        report "refuses wrong application_id" "exit=0 (want 1)"
-    else
-        rc=$?
-        expect_rc "refuses wrong application_id" "$rc" 1
-    fi
-}
+    output=$("$MIG" --use "$MIN" "$db" 2>&1) && exit_code=0 || exit_code=$?
+    case "$output" in
+        *"migrate: $want"*) said=yes ;;
+        *) said=no ;;
+    esac
 
-t_fingerprint_refuses_missing_table() {
-    # No metrics table at all -> caught by preflight before fingerprint runs.
-    # Documents that the preflight catches the easy cases first.
-    db=$TMP/nometrics.db
-    sqlite3 "$db" "CREATE TABLE foo (x INT); PRAGMA application_id = 1836019305;"
-    if "$MIG" --use "$MIN" "$db" >/dev/null 2>&1; then
-        report "refuses DB without metrics table" "exit=0 (want 1)"
+    if [ "$exit_code" = 1 ] && [ "$said" = yes ]; then
+        report "refuses a file that is not a database" ok
     else
-        rc=$?
-        expect_rc "refuses DB without metrics table" "$rc" 1
+        report "refuses a file that is not a database" "exit=$exit_code output='$output'"
     fi
 }
 
@@ -577,16 +543,6 @@ test_dry_run_up_to_date() {
     "$MIG" --use "$MIN" --no-backup "$TMP/dry-current.db"
 
     check_dry_run "dry-run reports up-to-date" "$TMP/dry-current.db" 0 up-to-date
-}
-
-t_dry_run_absent() {
-    out=$("$MIG" --use "$MIN" --dry-run "$TMP/does-not-exist.db" 2>/dev/null) && rc=0 || rc=$?
-
-    if [ "$rc" = 0 ] && [ "$out" = "status: absent" ]; then
-        report "dry-run reports absent" ok
-    else
-        report "dry-run reports absent" "exit=$rc stdout='$out'"
-    fi
 }
 
 test_dry_run_blocked_corrupt() {
@@ -770,19 +726,14 @@ t_migrates_alter_derived
 t_backup_created_by_default
 t_backup_holds_rows_still_in_the_wal
 t_no_backup_flag
-t_already_at_latest
-t_absent_db_is_nothing_to_do
 t_unopenable_path_still_fails
-t_refuses_corrupted_db
-t_wrong_application_id
-t_fingerprint_refuses_missing_table
+test_refuses_a_file_that_is_not_a_database
 t_fingerprint_refuses_extra_column
 t_fingerprint_refuses_wrong_type
 test_dry_run_pending_migration
 test_dry_run_pending_alter_derived
 test_dry_run_pending_v0_2
 test_dry_run_up_to_date
-t_dry_run_absent
 test_dry_run_blocked_corrupt
 test_dry_run_blocked_structural
 test_force_migrates_past_fingerprint

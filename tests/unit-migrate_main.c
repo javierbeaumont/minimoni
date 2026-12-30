@@ -57,8 +57,9 @@ static int fake_access(const char *path, int mode)
 static char g_calls[512]; /* every call given a database, in order, each path without g_dir */
 static int  g_compact_result;
 static char g_dir[64];
-static char g_failing_step[8];     /* the script that ends with g_step_result */
-static int  g_missing_version;     /* the version whose step is missing; -1 for none */
+static char g_failing_step[8]; /* the script that ends with g_step_result */
+static int  g_missing_version; /* the version whose step is missing; -1 for none */
+static int  g_preflight_result;
 static int  g_removals_to_failure; /* which removal fails, 1 being the next; 0 for none */
 static int  g_snapshot_result;
 static int  g_step_result;
@@ -131,9 +132,11 @@ int migrate_exec(const char *minimoni_exec, const char *db_path, const char *sql
 int migrate_preflight(const char *minimoni_exec, const char *db_path, int *out_version)
 {
     record(minimoni_exec, "preflight", db_path);
-    *out_version = g_version;
 
-    return 0;
+    if (g_preflight_result == 0)
+        *out_version = g_version;
+
+    return g_preflight_result;
 }
 
 int migrate_remove_copy(const char *path)
@@ -202,6 +205,7 @@ static void fresh(void)
     g_compact_result = 0;
     g_failing_step[0] = '\0';
     g_missing_version = -1;
+    g_preflight_result = 0;
     g_removals_to_failure = 0;
     g_snapshot_result = 0;
     g_step_result = 0;
@@ -460,9 +464,31 @@ static int test_skips_a_path_that_does_not_fit(void)
 
 /* --- Tests: do_migrate --- */
 
-/* With or without a backup, --dry-run and --force, do_migrate stops after preflight and prints
- * `reason`. */
-static int refuses_version(int version, const char *reason)
+static int test_finds_no_database(void)
+{
+    int ok = 1;
+
+    for (int dry_run = 0; dry_run <= 1; dry_run++) {
+        fresh();
+
+        if (remove(g_db) != 0)
+            fail(g_db);
+
+        int exit_code = migrate(dry_run, 0);
+
+        ok = ok && exit_code == 0 && g_calls[0] == '\0' &&
+             strcmp(g_stdout_text, dry_run ? "status: absent\n" : "") == 0 &&
+             ends_with(g_stderr_text, "/metrics.db does not exist; nothing to migrate\n");
+        drop();
+    }
+
+    return ok ? 0 : 1;
+}
+
+/* With or without a backup, --dry-run and --force, do_migrate stops after preflight and returns
+ * `want_exit_code`. Its stderr ends with `reason`, and only a dry run prints `status`. */
+static int stops_after_preflight(int preflight_result, int version, int want_exit_code,
+                                 const char *status, const char *reason)
 {
     int ok = 1;
 
@@ -470,13 +496,14 @@ static int refuses_version(int version, const char *reason)
         for (int dry_run = 0; dry_run <= 1; dry_run++) {
             for (int force = 0; force <= 1; force++) {
                 fresh();
+                g_preflight_result = preflight_result;
                 g_version = version;
                 capture();
                 int exit_code = do_migrate("minimoni", g_db, do_backup, dry_run, force);
                 captured();
 
-                ok = ok && exit_code == 1 && strstr(g_stderr_text, reason) &&
-                     strcmp(g_stdout_text, dry_run ? "status: blocked\n" : "") == 0 &&
+                ok = ok && exit_code == want_exit_code && ends_with(g_stderr_text, reason) &&
+                     strcmp(g_stdout_text, dry_run ? status : "") == 0 &&
                      strcmp(g_calls, "preflight metrics.db\n") == 0;
                 drop();
             }
@@ -486,17 +513,36 @@ static int refuses_version(int version, const char *reason)
     return ok;
 }
 
+static int test_finds_an_up_to_date_database(void)
+{
+    int ok = stops_after_preflight(0, 3, 0, "status: up-to-date\n",
+                                   "migrate: already at the latest version, nothing to do\n");
+
+    return ok ? 0 : 1;
+}
+
+/* do_migrate leaves the reason to preflight. */
+static int test_refuses_what_preflight_refuses(void)
+{
+    int ok = stops_after_preflight(1, 0, 1, "status: blocked\n",
+                                   "migrate: running minimoni from $PATH\n");
+
+    return ok ? 0 : 1;
+}
+
 static int test_refuses_a_version_newer_than_the_latest(void)
 {
-    int ok = refuses_version(
-        4, "migrate: database is at user_version=4, but this build only knows up to 3; refusing\n");
+    int ok = stops_after_preflight(
+        0, 4, 1, "status: blocked\n",
+        "migrate: database is at user_version=4, but this build only knows up to 3; refusing\n");
 
     return ok ? 0 : 1;
 }
 
 static int test_refuses_a_version_no_migration_starts_from(void)
 {
-    int ok = refuses_version(-1, "migrate: no migration starts from user_version=-1; refusing\n");
+    int ok = stops_after_preflight(0, -1, 1, "status: blocked\n",
+                                   "migrate: no migration starts from user_version=-1; refusing\n");
 
     return ok ? 0 : 1;
 }
@@ -952,6 +998,9 @@ static const struct test ALL_TESTS[] = {
     T(skips_one_this_user_cannot_run),
     T(skips_a_path_that_does_not_fit),
     /* do_migrate */
+    T(finds_no_database),
+    T(finds_an_up_to_date_database),
+    T(refuses_what_preflight_refuses),
     T(refuses_a_version_newer_than_the_latest),
     T(refuses_a_version_no_migration_starts_from),
     T(migrates_when_the_fingerprint_check_passes),
