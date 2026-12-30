@@ -26,6 +26,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/wait.h>
@@ -47,8 +48,7 @@ static void close_pipe(const int fds[2])
     }
 }
 
-/* One read into `sink`. Returns 0 at end of stream or on an error, 1 otherwise. */
-static int sink_read(int fd, struct sink *sink)
+static ssize_t sink_read(int fd, struct sink *sink)
 {
     char    scratch[256];
     int     keep = sink->len + 1 < sink->capacity;
@@ -58,28 +58,38 @@ static int sink_read(int fd, struct sink *sink)
     if (keep && got > 0)
         sink->len += (size_t)got;
 
-    return got > 0;
+    return got;
 }
 
 /* Both pipes at once, each until its end of stream: reading one to the end first deadlocks when
- * the child fills the other and blocks writing to it. */
-static void drain_both(int stdout_fd, struct sink *stdout_sink, int stderr_fd,
-                       struct sink *stderr_sink)
+ * the child fills the other and blocks writing to it. Returns 0, or the errno of a failed poll or
+ * read. */
+static int drain_both(int stdout_fd, struct sink *stdout_sink, int stderr_fd,
+                      struct sink *stderr_sink)
 {
     struct pollfd pipes[2] = {{stdout_fd, POLLIN, 0}, {stderr_fd, POLLIN, 0}};
     struct sink  *sinks[2] = {stdout_sink, stderr_sink};
+    int           failed_errno = 0;
 
     /* poll skips an fd set to -1, which is how a finished stream leaves the loop. */
-    while (pipes[0].fd >= 0 || pipes[1].fd >= 0) {
+    while (failed_errno == 0 && (pipes[0].fd >= 0 || pipes[1].fd >= 0)) {
         if (poll(pipes, 2, -1) < 0) {
-            if (errno == EINTR)
-                continue;
+            if (errno != EINTR)
+                failed_errno = errno;
 
-            break;
+            continue;
         }
 
         for (int i = 0; i < 2; i++) {
-            if (pipes[i].revents && !sink_read(pipes[i].fd, sinks[i]))
+            if (!pipes[i].revents)
+                continue;
+
+            ssize_t got = sink_read(pipes[i].fd, sinks[i]);
+
+            if (got < 0)
+                failed_errno = errno;
+
+            if (got <= 0)
                 pipes[i].fd = -1;
         }
     }
@@ -88,6 +98,28 @@ static void drain_both(int stdout_fd, struct sink *stdout_sink, int stderr_fd,
         if (sinks[i]->capacity > 0)
             sinks[i]->text[sinks[i]->len] = '\0';
     }
+
+    return failed_errno;
+}
+
+/* Fits the longest reason report() writes, with the longest path. */
+#define REASON_SIZE (MAX_PATH_LEN + 128)
+
+/* Writes the reason, a whole line, after the `len` bytes `text` holds, cutting their end to make
+ * room. */
+[[gnu::format(printf, 3, 4)]] static void report(char text[STDERR_SIZE], size_t len,
+                                                 const char *fmt, ...)
+{
+    if (len > STDERR_SIZE - REASON_SIZE - 1)
+        len = STDERR_SIZE - REASON_SIZE - 1;
+
+    if (len > 0 && text[len - 1] != '\n')
+        text[len++] = '\n';
+
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(text + len, STDERR_SIZE - len, fmt, args);
+    va_end(args);
 }
 
 int migrate_exec(const char *minimoni_exec, const char *db_path, const char *sql, const char *value,
@@ -105,6 +137,7 @@ int migrate_exec(const char *minimoni_exec, const char *db_path, const char *sql
 
     if (pipe(stdout_pipe) != 0 || pipe(stderr_pipe) != 0 || pipe(exec_pipe) != 0 ||
         fcntl(exec_pipe[1], F_SETFD, FD_CLOEXEC) != 0) {
+        report(stderr_text, 0, "migrate: '%s' not run: %s\n", minimoni_exec, strerror(errno));
         close_pipe(stdout_pipe);
         close_pipe(stderr_pipe);
         close_pipe(exec_pipe);
@@ -115,6 +148,7 @@ int migrate_exec(const char *minimoni_exec, const char *db_path, const char *sql
     pid_t pid = fork();
 
     if (pid < 0) {
+        report(stderr_text, 0, "migrate: '%s' not run: %s\n", minimoni_exec, strerror(errno));
         close_pipe(stdout_pipe);
         close_pipe(stderr_pipe);
         close_pipe(exec_pipe);
@@ -156,7 +190,7 @@ int migrate_exec(const char *minimoni_exec, const char *db_path, const char *sql
     struct sink stdout_sink = {.text = stdout_text, .capacity = stdout_size};
     struct sink stderr_sink = {.text = stderr_text, .capacity = STDERR_SIZE};
 
-    drain_both(stdout_pipe[0], &stdout_sink, stderr_pipe[0], &stderr_sink);
+    int read_errno = drain_both(stdout_pipe[0], &stdout_sink, stderr_pipe[0], &stderr_sink);
 
     int     exec_errno = 0;
     ssize_t errno_len = read(exec_pipe[0], &exec_errno, sizeof(exec_errno));
@@ -167,15 +201,32 @@ int migrate_exec(const char *minimoni_exec, const char *db_path, const char *sql
 
     int   status = 0;
     pid_t waited_pid = waitpid(pid, &status, 0);
+    int   wait_errno = errno;
 
-    if (errno_len == (ssize_t)sizeof(exec_errno))
+    if (errno_len == (ssize_t)sizeof(exec_errno)) {
+        report(stderr_text, stderr_sink.len, "migrate: '%s' not run: %s\n", minimoni_exec,
+               strerror(exec_errno));
         return -2;
+    }
 
-    if (waited_pid < 0)
-        return -1;
+    /* Checked before the signal: closing a pipe not read to its end can kill the child. */
+    if (read_errno != 0) {
+        report(stderr_text, stderr_sink.len, "migrate: the output of '%s' could not be read: %s\n",
+               minimoni_exec, strerror(read_errno));
+        return -4;
+    }
 
-    if (!WIFEXITED(status))
+    if (waited_pid < 0) {
+        report(stderr_text, stderr_sink.len, "migrate: '%s' could not be waited for: %s\n",
+               minimoni_exec, strerror(wait_errno));
+        return -4;
+    }
+
+    if (!WIFEXITED(status)) {
+        report(stderr_text, stderr_sink.len, "migrate: '%s' killed by signal %d\n", minimoni_exec,
+               WTERMSIG(status));
         return -3;
+    }
 
     return WEXITSTATUS(status);
 }

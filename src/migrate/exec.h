@@ -37,10 +37,13 @@
  * The child's stdout and stderr are captured, NUL-terminated and silently cut to fit their buffers.
  * With stdout_text NULL and stdout_size 0, stdout is dropped.
  *
- * Returns the child's exit status (0/1/2 per `minimoni db exec`), or:
- *   -1 pipe, fcntl, fork or waitpid failed
+ * Returns the child's exit status (0/1/2 per `minimoni db exec`), or one of these, with the reason
+ * as the last line of stderr_text, after at most the first 128 bytes of the child's stderr:
+ *   -1 pipe, fcntl or fork failed
  *   -2 exec failed (binary not found, not executable, etc.)
- *   -3 child crashed (signal) */
+ *   -3 the child was killed by a signal
+ *   -4 reading the child's output or waitpid failed
+ * After -3 or -4 the SQL may have run. */
 int migrate_exec(const char *minimoni_exec, const char *db_path, const char *sql, const char *value,
                  char *stdout_text, size_t stdout_size, char stderr_text[STDERR_SIZE]);
 

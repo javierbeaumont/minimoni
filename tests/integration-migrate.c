@@ -20,11 +20,11 @@
  */
 
 /* Integration tests for src/migrate/exec.c with a real child process standing in for minimoni:
- * what migrate_exec does with the pipes it opens, and how it tells a failed exec from a program
- * that ran. */
+ * what migrate_exec does with the pipes it opens, and what it reports about the child. */
 
 #define _POSIX_C_SOURCE 200809L
 
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
@@ -140,16 +140,19 @@ static int test_leaks_no_pipe_end_to_the_program(void)
 }
 
 /* A child that outlived its failed exec would print the rest of this suite into stdout_text. */
-static int test_returns_minus_2_when_exec_fails(void)
+static int test_reports_why_exec_failed(void)
 {
-    char stdout_text[64];
-    char stderr_text[STDERR_SIZE];
+    const char *missing = "/nonexistent/minimoni";
+    char        stdout_text[64];
+    char        stderr_text[STDERR_SIZE];
+    char        want[256];
     alarm(20);
-    int result = migrate_exec("/nonexistent/minimoni", "db", "SELECT 1", NULL, stdout_text,
-                              sizeof(stdout_text), stderr_text);
+    int result = migrate_exec(missing, "db", "SELECT 1", NULL, stdout_text, sizeof(stdout_text),
+                              stderr_text);
     alarm(0);
+    snprintf(want, sizeof(want), "migrate: '%s' not run: %s\n", missing, strerror(ENOENT));
 
-    return result == -2 && stdout_text[0] == '\0' ? 0 : 1;
+    return result == -2 && stdout_text[0] == '\0' && strcmp(stderr_text, want) == 0 ? 0 : 1;
 }
 
 /* A shell exits 127 for a command it cannot find. */
@@ -168,14 +171,54 @@ static int test_returns_127_from_a_program_that_ran(void)
     return result == 127 ? 0 : 1;
 }
 
+/* With SIGCHLD ignored, the kernel reaps the child before waitpid can. */
+static int test_reports_why_waitpid_failed(void)
+{
+    if (write_child("echo oops >&2") != 0)
+        return 1;
+
+    char stdout_text[64];
+    char stderr_text[STDERR_SIZE];
+    char want[256];
+    signal(SIGCHLD, SIG_IGN);
+    alarm(20);
+    int result = migrate_exec(g_child, "db", "SELECT 1", NULL, stdout_text, sizeof(stdout_text),
+                              stderr_text);
+    alarm(0);
+    signal(SIGCHLD, SIG_DFL);
+    snprintf(want, sizeof(want), "oops\nmigrate: '%s' could not be waited for: %s\n", g_child,
+             strerror(ECHILD));
+
+    return result == -4 && strcmp(stderr_text, want) == 0 ? 0 : 1;
+}
+
+static int test_reports_the_signal_that_killed_the_child(void)
+{
+    if (write_child("echo oops >&2\nkill -KILL $$") != 0)
+        return 1;
+
+    char stdout_text[64];
+    char stderr_text[STDERR_SIZE];
+    char want[256];
+    alarm(20);
+    int result = migrate_exec(g_child, "db", "SELECT 1", NULL, stdout_text, sizeof(stdout_text),
+                              stderr_text);
+    alarm(0);
+    snprintf(want, sizeof(want), "oops\nmigrate: '%s' killed by signal %d\n", g_child, SIGKILL);
+
+    return result == -3 && strcmp(stderr_text, want) == 0 ? 0 : 1;
+}
+
 /* --- Runner --- */
 
 static const struct test ALL_TESTS[] = {
     T(reads_both_pipes_at_once),
     T(reads_the_stdout_it_drops),
     T(leaks_no_pipe_end_to_the_program),
-    T(returns_minus_2_when_exec_fails),
+    T(reports_why_exec_failed),
     T(returns_127_from_a_program_that_ran),
+    T(reports_why_waitpid_failed),
+    T(reports_the_signal_that_killed_the_child),
 };
 
 int main(void)
