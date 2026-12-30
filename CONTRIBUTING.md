@@ -48,6 +48,7 @@ binary, with real ports and real peers.
 
 These files under `tests/` are not a test tier, so they take no prefix:
 
+- `capture.h`: how a suite reads what the code logs.
 - `config-helpers.h`: the fixtures the config suites share.
 - `contract-units.c`: the reference values the JS mirror of `src/units.c` is checked against.
 - `embed.h`: a stand-in for the generated dashboard bundle.

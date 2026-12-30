@@ -142,7 +142,8 @@ tidy:
 # + tools/devserver; the DOM files are covered by the browser paths and the e2e-cli.sh bundle check
 # instead).
 test-unit: ci-image \
-      tests/unit-alerts.c tests/unit-config.c tests/unit-config_alerts.c tests/config-helpers.h \
+      tests/capture.h tests/unit-alerts.c tests/unit-config.c tests/unit-config_alerts.c \
+      tests/config-helpers.h \
       tests/unit-db.c tests/unit-db_cmd.c tests/unit-downsample.c tests/unit-http.c \
       tests/unit-json.c tests/unit-metrics.c tests/unit-migrate.c tests/unit-migrate_exec.c \
       tests/unit-migrate_main.c tests/unit-units.c tests/contract-units.c tests/embed.h \

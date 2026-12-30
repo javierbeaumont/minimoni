@@ -40,6 +40,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "capture.h"
 #include "runner.h"
 
 /* Seams for what alerts.c calls besides BearSSL; src/json.c would pull units.c and config.c, and
@@ -215,31 +216,17 @@ static int test_policy_propagates_expired(void)
 
 /* --- The command --- */
 
-/* run_command's result for `alert`, with what it logged in `log`. */
-static int run_logged(const alert_cfg_t *alert, char *log, size_t size)
+/* Whether run_command on `command` returns `want_sent` and logs only `want_log`. */
+static int command_gives(const char *command, int want_sent, const char *want_log)
 {
-    char path[64];
+    struct alert_cfg alert = {.name = "a", .metric = "load_1m", .op = ">", .threshold = 1};
 
-    snprintf(path, sizeof(path), "/tmp/minimoni-alerts-command-%d.log", (int)getpid());
-    fflush(stderr);
-    if (!freopen(path, "w", stderr))
-        return -1;
+    snprintf(alert.command, sizeof(alert.command), "%s", command);
 
-    int sent = run_command(alert, "firing", 2);
+    capture();
+    int sent = run_command(&alert, "firing", 2);
 
-    fflush(stderr);
-    if (!freopen("/dev/null", "w", stderr))
-        return -1;
-
-    FILE  *file = fopen(path, "r");
-    size_t len = file ? fread(log, 1, size - 1, file) : 0;
-
-    if (file)
-        fclose(file);
-    log[len] = '\0';
-    unlink(path);
-
-    return sent;
+    return strcmp(captured(), want_log) == 0 && sent == want_sent;
 }
 
 /* Every process of the command holds the pipe's write end: the read end gets EOF only once all of
@@ -248,21 +235,21 @@ static int run_logged(const alert_cfg_t *alert, char *log, size_t size)
  * crosses a second meanwhile. */
 static int test_command_running_at_the_limit_is_killed_with_its_group(void)
 {
-    alert_cfg_t alert = {.name = "a", .metric = "load_1m", .op = ">", .threshold = 1};
-    char        byte, expected[512], log[512], ready[64];
-    int         ends[2];
+    char byte;
+    char command[128];
+    char ready[64];
+    char want[256];
+    int  ends[2];
 
     snprintf(ready, sizeof(ready), "/tmp/minimoni-alerts-ready-%d", (int)getpid());
-    snprintf(alert.command, sizeof(alert.command), "trap '' TERM; sleep 60 & : > %s; sleep 30",
-             ready);
-    snprintf(expected, sizeof(expected), "alerts: command '%s' timed out after 10 s\n",
-             alert.command);
+    snprintf(command, sizeof(command), "trap '' TERM; sleep 60 & : > %s; sleep 30", ready);
+    snprintf(want, sizeof(want), "alerts: command '%s' timed out after 10 s\n", command);
 
     if (pipe(ends) != 0)
         return 1;
 
     g_ready_path = ready;
-    int    sent = run_logged(&alert, log, sizeof(log));
+    int    ok = command_gives(command, 0, want);
     time_t waited = g_clock_skew;
     g_ready_path = NULL;
     g_clock_skew = 0;
@@ -275,27 +262,25 @@ static int test_command_running_at_the_limit_is_killed_with_its_group(void)
     close(ends[0]);
     unlink(ready);
 
-    return !sent && waited >= 9 && waited <= 10 && all_dead && none_left &&
-                   strcmp(log, expected) == 0
-               ? 0
-               : 1;
+    return ok && waited >= 9 && waited <= 10 && all_dead && none_left ? 0 : 1;
 }
 
 /* As with doas, the kill is refused: run_command does not wait for the command, and the test ends
  * it. */
 static int test_command_that_cannot_be_killed_is_left_to_run(void)
 {
-    alert_cfg_t alert = {.name = "a", .metric = "load_1m", .op = ">", .threshold = 1};
-    char        expected[512], log[512], ready[64];
+    char command[128];
+    char ready[64];
+    char want[256];
 
     snprintf(ready, sizeof(ready), "/tmp/minimoni-alerts-ready-%d", (int)getpid());
-    snprintf(alert.command, sizeof(alert.command), ": > %s; sleep 30", ready);
-    snprintf(expected, sizeof(expected),
-             "alerts: command '%s' timed out after 10 s and could not be killed\n", alert.command);
+    snprintf(command, sizeof(command), ": > %s; sleep 30", ready);
+    snprintf(want, sizeof(want),
+             "alerts: command '%s' timed out after 10 s and could not be killed\n", command);
 
     g_kill_refused = 1;
     g_ready_path = ready;
-    int sent = run_logged(&alert, log, sizeof(log));
+    int ok = command_gives(command, 0, want);
     g_kill_refused = 0;
     g_ready_path = NULL;
     g_clock_skew = 0;
@@ -308,81 +293,50 @@ static int test_command_that_cannot_be_killed_is_left_to_run(void)
     }
     unlink(ready);
 
-    return !sent && left_running && strcmp(log, expected) == 0 ? 0 : 1;
+    return ok && left_running ? 0 : 1;
 }
 
-static int test_command_that_exits_0_is_sent(void)
-{
-    alert_cfg_t alert = {
-        .name = "a", .metric = "load_1m", .op = ">", .threshold = 1, .command = "true"};
-    char log[512];
-
-    int sent = run_logged(&alert, log, sizeof(log));
-
-    return sent == 1 && log[0] == '\0' ? 0 : 1;
-}
+static int test_command_that_exits_0_is_sent(void) { return command_gives("true", 1, "") ? 0 : 1; }
 
 static int test_command_that_fails_logs_its_exit_code(void)
 {
-    alert_cfg_t alert = {
-        .name = "a", .metric = "load_1m", .op = ">", .threshold = 1, .command = "exit 3"};
-    const char *expected = "alerts: command 'exit 3' exited 3\n";
-    char        log[512];
-
-    int sent = run_logged(&alert, log, sizeof(log));
-
-    return !sent && strcmp(log, expected) == 0 ? 0 : 1;
+    return command_gives("exit 3", 0, "alerts: command 'exit 3' exited 3\n") ? 0 : 1;
 }
 
 static int test_command_ended_by_a_signal_logs_the_signal(void)
 {
-    alert_cfg_t alert = {
-        .name = "a", .metric = "load_1m", .op = ">", .threshold = 1, .command = "kill -KILL $$"};
-    const char *expected = "alerts: command 'kill -KILL $$' killed by signal 9\n";
-    char        log[512];
-
-    int sent = run_logged(&alert, log, sizeof(log));
-
-    return !sent && strcmp(log, expected) == 0 ? 0 : 1;
+    return command_gives("kill -KILL $$", 0, "alerts: command 'kill -KILL $$' killed by signal 9\n")
+               ? 0
+               : 1;
 }
 
 /* With SIGCHLD ignored, the kernel reaps the command before run_command can wait for it. */
 static int test_command_that_cannot_be_waited_for_is_not_sent(void)
 {
-    alert_cfg_t alert = {
-        .name = "a", .metric = "load_1m", .op = ">", .threshold = 1, .command = "true"};
-    char expected[128], log[512];
+    char want[128];
 
-    snprintf(expected, sizeof(expected), "alerts: command 'true' could not be waited for: %s\n",
+    snprintf(want, sizeof(want), "alerts: command 'true' could not be waited for: %s\n",
              strerror(ECHILD));
+
     signal(SIGCHLD, SIG_IGN);
-    int sent = run_logged(&alert, log, sizeof(log));
+    int ok = command_gives("true", 0, want);
     signal(SIGCHLD, SIG_DFL);
 
-    return !sent && strcmp(log, expected) == 0 ? 0 : 1;
+    return ok ? 0 : 1;
 }
 
 /* With SIGHUP and SIGPIPE ignored, as under serve, each still kills the command's shell. */
 static int test_command_starts_with_sighup_and_sigpipe_at_default(void)
 {
-    alert_cfg_t sighup = {
-        .name = "a", .metric = "load_1m", .op = ">", .threshold = 1, .command = "kill -HUP $$"};
-    alert_cfg_t sigpipe = {
-        .name = "a", .metric = "load_1m", .op = ">", .threshold = 1, .command = "kill -PIPE $$"};
-    char sighup_log[512], sigpipe_log[512];
-
     signal(SIGHUP, SIG_IGN);
     signal(SIGPIPE, SIG_IGN);
-    int sighup_sent = run_logged(&sighup, sighup_log, sizeof(sighup_log));
-    int sigpipe_sent = run_logged(&sigpipe, sigpipe_log, sizeof(sigpipe_log));
+    int ok =
+        command_gives("kill -HUP $$", 0, "alerts: command 'kill -HUP $$' killed by signal 1\n") &&
+        command_gives("kill -PIPE $$", 0, "alerts: command 'kill -PIPE $$' killed by signal 13\n");
     signal(SIGHUP, SIG_DFL);
     signal(SIGPIPE, SIG_DFL);
 
-    return !sighup_sent && !sigpipe_sent &&
-                   strcmp(sighup_log, "alerts: command 'kill -HUP $$' killed by signal 1\n") == 0 &&
-                   strcmp(sigpipe_log, "alerts: command 'kill -PIPE $$' killed by signal 13\n") == 0
-               ? 0
-               : 1;
+    return ok ? 0 : 1;
 }
 
 /* --- Runner --- */

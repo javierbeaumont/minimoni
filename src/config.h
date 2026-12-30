@@ -50,7 +50,7 @@ typedef enum {
 #define WHEN_DIGITS 12
 #define WHEN_DECIMALS 3
 
-typedef struct {
+typedef struct alert_cfg {
     char           name[64];
     int            named; /* 1 when the config gave the name, 0 when it is the condition */
     char           metric[32];
@@ -63,7 +63,7 @@ typedef struct {
     alert_format_t format; /* default: ALERT_FORMAT_JSON */
 } alert_cfg_t;
 
-typedef struct {
+typedef struct config {
     /* [server] */
     char listen[64];            /* default: "0.0.0.0:8080" */
     int  max_dashboards;        /* live dashboards allowed at once, default: 4, min: 1 */

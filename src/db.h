@@ -89,7 +89,7 @@ int db_consolidate(db_t *db);
 /* --- Query API --- */
 
 /* One row of metrics, either from the latest snapshot or from a range query. */
-typedef struct {
+typedef struct db_row {
     char timestamp[24];
     long unix_time;
     /* load (always valid) */

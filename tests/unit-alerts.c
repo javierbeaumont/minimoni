@@ -32,6 +32,7 @@
 #include <spawn.h>
 #include <stdlib.h>
 
+#include "capture.h"
 #include "runner.h"
 
 #include "alerts.h"
@@ -85,8 +86,7 @@ const br_x509_class br_x509_minimal_vtable = {sizeof(br_x509_minimal_context),
                                               fake_end_chain,
                                               fake_get_pkey};
 
-/* Only referenced from post_webhook, which these tests do not reach; defined so the module links
- * without libbearssl.a. */
+/* No test gets as far as TLS; defined so the module links without libbearssl.a. */
 void br_ssl_client_init_full(br_ssl_client_context *cc, br_x509_minimal_context *xc,
                              const br_x509_trust_anchor *ta, size_t num)
 {
@@ -148,8 +148,7 @@ int br_sslio_read(br_sslio_context *ctx, void *dst, size_t len)
 
 void br_ssl_engine_close(br_ssl_engine_context *cc) { (void)cc; }
 
-/* The trust anchor loader, also reached only from post_webhook; tests/integration-trust.c runs the
- * real one. */
+/* The trust anchor loader; tests/integration-trust.c runs the real one. */
 int trust_load(trust_t *t, const char *path)
 {
     (void)t;
@@ -621,33 +620,14 @@ static int test_swap_io_metrics_without_a_sample_have_no_value(void)
 
 static int test_no_system_store_points_to_ca_file(void)
 {
-    char path[64];
-    snprintf(path, sizeof(path), "/tmp/minimoni-test-anchors-%d.txt", getpid());
+    struct trust trust;
+    const char  *want =
+        "alerts: webhook to hooks.example not delivered, no system CA store; set ca_file under [alerts]\n";
 
-    fflush(stderr);
-    if (!freopen(path, "w", stderr))
-        return 1;
+    capture();
+    int result = load_anchors("", "hooks.example", &trust);
 
-    trust_t trust;
-    int     rc = load_anchors("", "hooks.example", &trust);
-
-    fflush(stderr);
-    if (!freopen("/dev/null", "w", stderr))
-        return 1;
-
-    char   err[256];
-    FILE  *file = fopen(path, "r");
-    size_t len = file ? fread(err, 1, sizeof(err) - 1, file) : 0;
-    err[len] = '\0';
-
-    if (file)
-        fclose(file);
-    unlink(path);
-
-    return rc == -1 && strstr(err, "alerts: webhook to hooks.example not delivered, no system CA "
-                                   "store; set ca_file under [alerts]\n")
-               ? 0
-               : 1;
+    return strcmp(captured(), want) == 0 && result == -1 ? 0 : 1;
 }
 
 /* --- The request: what does not fit is not sent --- */
@@ -822,32 +802,14 @@ static int test_command_gets_the_numbers_of_the_message(void)
 
 static int test_command_that_cannot_start_fails(void)
 {
-    alert_cfg_t alert = {
+    struct alert_cfg alert = {
         .name = "a", .metric = "load_1m", .op = ">", .threshold = 1, .command = "true"};
-    char log[256], path[64];
+    const char *want = "alerts: command 'true' not run: No such file or directory\n";
 
-    snprintf(path, sizeof(path), "/tmp/minimoni-alerts-spawn-%d.log", (int)getpid());
-    fflush(stderr);
-    if (!freopen(path, "w", stderr))
-        return 1;
-
+    capture();
     int sent = run_command(&alert, "firing", 2);
 
-    fflush(stderr);
-    if (!freopen("/dev/null", "w", stderr))
-        return 1;
-
-    FILE  *file = fopen(path, "r");
-    size_t len = file ? fread(log, 1, sizeof(log) - 1, file) : 0;
-
-    if (file)
-        fclose(file);
-    log[len] = '\0';
-    unlink(path);
-
-    return !sent && strcmp(log, "alerts: command 'true' not run: No such file or directory\n") == 0
-               ? 0
-               : 1;
+    return strcmp(captured(), want) == 0 && !sent ? 0 : 1;
 }
 
 /* --- The json format's body --- */
@@ -1295,40 +1257,24 @@ static int test_alertmanager_body_whose_host_does_not_fit_escaped_is_refused(voi
 /* Refused before any connection, and the log says so. */
 static int test_alertmanager_webhook_whose_body_does_not_fit_is_not_sent(void)
 {
-    static config_t cfg;
-    alert_cfg_t     alert = {.named = 1,
-                             .metric = "load_1m",
-                             .op = ">",
-                             .threshold = 1,
-                             .webhook = "http://127.0.0.1:1/hook",
-                             .format = ALERT_FORMAT_ALERTMANAGER};
-    char            log[512], path[64];
+    static struct config cfg;
+    struct alert_cfg     alert = {.named = 1,
+                                  .metric = "load_1m",
+                                  .op = ">",
+                                  .threshold = 1,
+                                  .webhook = "http://127.0.0.1:1/hook",
+                                  .format = ALERT_FORMAT_ALERTMANAGER};
+    char                 want[256];
 
     memset(alert.name, '"', sizeof(alert.name) - 1);
     memset(cfg.title, '"', sizeof(cfg.title) - 1);
-    snprintf(path, sizeof(path), "/tmp/minimoni-alerts-post-%d.log", (int)getpid());
-    fflush(stderr);
-    if (!freopen(path, "w", stderr))
-        return 1;
+    snprintf(want, sizeof(want),
+             "alerts: '%.32s' webhook body does not fit in 3072 bytes; skipped\n", alert.name);
 
+    capture();
     int sent = post_webhook(&cfg, &alert, "firing", 5, "2000-01-01T00:00:00Z", "", NOW);
 
-    fflush(stderr);
-    if (!freopen("/dev/null", "w", stderr))
-        return 1;
-
-    FILE  *file = fopen(path, "r");
-    size_t len = file ? fread(log, 1, sizeof(log) - 1, file) : 0;
-
-    if (file)
-        fclose(file);
-    log[len] = '\0';
-    unlink(path);
-
-    return sent == 0 && strstr(log, "webhook body does not fit in 3072 bytes; skipped") &&
-                   !strstr(log, "connect")
-               ? 0
-               : 1;
+    return strcmp(captured(), want) == 0 && !sent ? 0 : 1;
 }
 
 /* --- The grafana format's body --- */
@@ -1573,43 +1519,20 @@ static int test_slack_body_that_does_not_fit_is_refused(void)
 
 /* --- A check: what alerts_evaluate logs, from the alert log's answers --- */
 
-/* The log of one check of an alert named 'a' on `metric` > 1 with no action, so nothing is
- * delivered: the load is `load`, the uptime 100 s, readable or not. */
+/* The log of one check of an alert on `metric` > 1, with no action. */
 static const char *check_log(const char *metric, double load, int uptime_valid)
 {
-    static config_t cfg;
-    static char     log[1024];
-    db_row_t        row = {.load_1m = load};
+    static struct config cfg = {.alert_count = 1};
+    struct alert_cfg    *alert = &cfg.alerts[0];
+    struct db_row        row = {.load_1m = load};
 
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.alert_count = 1;
-    snprintf(cfg.alerts[0].name, sizeof(cfg.alerts[0].name), "a");
-    snprintf(cfg.alerts[0].metric, sizeof(cfg.alerts[0].metric), "%s", metric);
-    snprintf(cfg.alerts[0].op, sizeof(cfg.alerts[0].op), ">");
-    cfg.alerts[0].threshold = 1;
-    cfg.alerts[0].threshold_decimals = 2;
+    *alert = (struct alert_cfg){.name = "a", .op = ">", .threshold = 1, .threshold_decimals = 2};
+    snprintf(alert->metric, sizeof(alert->metric), "%s", metric);
 
-    char path[64];
-    snprintf(path, sizeof(path), "/tmp/minimoni-alerts-check-%d.log", (int)getpid());
-    fflush(stderr);
-    if (!freopen(path, "w", stderr))
-        return "";
-
+    capture();
     alerts_evaluate(NULL, &cfg, &row, 85, 1e9, 1, uptime_valid, 100);
 
-    fflush(stderr);
-    if (!freopen("/dev/null", "w", stderr))
-        return "";
-
-    FILE  *file = fopen(path, "r");
-    size_t len = file ? fread(log, 1, sizeof(log) - 1, file) : 0;
-
-    if (file)
-        fclose(file);
-    log[len] = '\0';
-    unlink(path);
-
-    return log;
+    return captured();
 }
 
 static int test_check_logs_the_resolve_of_a_firing_alert(void)
@@ -1786,7 +1709,7 @@ static const test_t ALL_TESTS[] = {
 
 int main(void)
 {
-    /* Silence parse_url's refusals so the output stays readable. */
+    /* Keeps the output readable. */
     if (!freopen("/dev/null", "w", stderr))
         return 2;
 
