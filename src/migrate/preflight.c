@@ -38,8 +38,8 @@ static void chomp(char *s)
         s[n - 1] = '\0';
 }
 
-/* Run a query via `minimoni db exec`, with its output in `stdout_text`. Returns what migrate_exec
- * does, with the reason reported when that is not 0. */
+/* 0 when `minimoni db exec` ran the query, with its output in `stdout_text`; 1, with the reason
+ * reported, otherwise. */
 static int read_scalar(const char *minimoni_exec, const char *db_path, const char *sql,
                        char *stdout_text, size_t stdout_size)
 {
@@ -52,21 +52,10 @@ static int read_scalar(const char *minimoni_exec, const char *db_path, const cha
         return 0;
     }
 
-    if (result < 0) {
-        fprintf(stderr, "migrate: failed to invoke '%s': ", minimoni_exec);
-        if (result == -1)
-            fprintf(stderr, "fork failed\n");
-        else if (result == -2)
-            fprintf(stderr, "exec failed (binary not found or not executable)\n");
-        else
-            fprintf(stderr, "child terminated abnormally\n");
-
-        return result;
-    }
-
+    fprintf(stderr, "migrate: cannot check the database with %s (db exec rc=%d)\n", sql, result);
     fputs(stderr_text, stderr);
 
-    return result;
+    return 1;
 }
 
 int migrate_preflight(const char *minimoni_exec, const char *db_path, int *out_version)

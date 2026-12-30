@@ -90,15 +90,17 @@ static int verify_schema(const char *minimoni_exec, const char *db_path, int ver
                                sizeof(stdout_text), stderr_text);
 
     if (result != 0) {
-        fprintf(stderr, "migrate: failed to read schema for fingerprint check: %s",
-                stderr_text[0] ? stderr_text : "(no error message)\n");
+        fprintf(stderr, "migrate: failed to read schema for fingerprint check (db exec rc=%d)\n",
+                result);
+        fputs(stderr_text, stderr);
+
         return 1;
     }
 
     if (strcmp(stdout_text, expected) != 0) {
         fprintf(
             stderr,
-            "migrate: v%d schema fingerprint mismatch: this database is not structurally a canonical minimoni v0.%d schema, refusing.\n"
+            "migrate: v%d schema fingerprint mismatch: this is not the structure of a minimoni v0.%d database, refusing.\n"
             "Review the divergence; re-run with --force to migrate anyway (a backup is always taken).\n"
             "--- expected ---\n%s"
             "--- got ---\n%s",

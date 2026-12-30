@@ -314,7 +314,7 @@ static int test_v1_fingerprint_refuses_an_extra_column(void)
              V1_SCHEMA_FINGERPRINT);
     snprintf(
         want, sizeof(want),
-        "migrate: v1 schema fingerprint mismatch: this database is not structurally a canonical minimoni v0.2 schema, refusing.\n"
+        "migrate: v1 schema fingerprint mismatch: this is not the structure of a minimoni v0.2 database, refusing.\n"
         "Review the divergence; re-run with --force to migrate anyway (a backup is always taken).\n"
         "--- expected ---\n%s"
         "--- got ---\n%s",
@@ -348,15 +348,20 @@ static int test_v1_fingerprint_says_a_long_schema_may_be_cut(void)
     return ok ? 0 : 1;
 }
 
-static int test_v1_fingerprint_refuses_when_the_schema_cannot_be_read(void)
+static int test_v1_fingerprint_refuses_an_unreadable_schema(void)
 {
     fresh();
     g_exec_result = 1;
 
-    int result = migrations_find(1)->verify_source("minimoni", "metrics.db");
+    capture();
+    int         result = migrations_find(1)->verify_source("minimoni", "metrics.db");
+    const char *said = captured();
+    int         ok =
+        result == 1 &&
+        strcmp(said, "migrate: failed to read schema for fingerprint check (db exec rc=1)\n") == 0;
     drop();
 
-    return result == 1 ? 0 : 1;
+    return ok ? 0 : 1;
 }
 
 /* The error is not cut, even with the longest path. */
@@ -367,8 +372,8 @@ static int test_v1_fingerprint_reports_what_db_exec_said(void)
     char want[512];
     snprintf(reason, sizeof(reason), "db exec: cannot open '%0*d': unable to open database file\n",
              MAX_PATH_LEN, 0);
-    snprintf(want, sizeof(want), "migrate: failed to read schema for fingerprint check: %s",
-             reason);
+    snprintf(want, sizeof(want),
+             "migrate: failed to read schema for fingerprint check (db exec rc=2)\n%s", reason);
     g_exec_result = 2;
     g_exec_stderr = reason;
 
@@ -376,6 +381,23 @@ static int test_v1_fingerprint_reports_what_db_exec_said(void)
     int         result = migrations_find(1)->verify_source("minimoni", "metrics.db");
     const char *said = captured();
     int         ok = result == 1 && strcmp(said, want) == 0;
+    drop();
+
+    return ok ? 0 : 1;
+}
+
+static int test_v1_fingerprint_reports_why_minimoni_never_ran(void)
+{
+    fresh();
+    g_exec_result = -1;
+    g_exec_stderr = "migrate: 'minimoni' not run: Too many open files\n";
+
+    capture();
+    int         result = migrations_find(1)->verify_source("minimoni", "metrics.db");
+    const char *said = captured();
+    int ok = result == 1 &&
+             strcmp(said, "migrate: failed to read schema for fingerprint check (db exec rc=-1)\n"
+                          "migrate: 'minimoni' not run: Too many open files\n") == 0;
     drop();
 
     return ok ? 0 : 1;
@@ -409,8 +431,9 @@ static const struct answer SOUND[NUM_CHECKS + 1] = {
 };
 
 /* Preflight prints only `reason` and returns no version when the database is sound but for `check`,
- * which gives `output` and `result`. */
-static int preflight_refuses(enum check check, const char *output, int result, const char *reason)
+ * which gives `output`, `error` on stderr and `result`. */
+static int preflight_refuses(enum check check, const char *output, const char *error, int result,
+                             const char *reason)
 {
     struct answer answers[NUM_CHECKS + 1];
     memcpy(answers, SOUND, sizeof(answers));
@@ -419,6 +442,7 @@ static int preflight_refuses(enum check check, const char *output, int result, c
 
     fresh();
     g_answers = answers;
+    g_exec_stderr = error;
     int version = -1;
     capture();
     int preflight_result = migrate_preflight("minimoni", "metrics.db", &version);
@@ -433,9 +457,43 @@ static int test_preflight_refuses_a_damaged_database(void)
 {
     int ok = preflight_refuses(
         INTEGRITY,
-        "*** in database main ***\nTree 6 page 60: btreeInitPage() returns error code 11\n", 0,
+        "*** in database main ***\nTree 6 page 60: btreeInitPage() returns error code 11\n", NULL,
+        0,
         "migrate: PRAGMA integrity_check failed (first problem: '*** in database main ***\n"
         "Tree 6 page 60: btreeInitPage() returns error code 11'); refusing to migrate a damaged database\n");
+
+    return ok ? 0 : 1;
+}
+
+static int test_preflight_reports_an_unexplained_failure(void)
+{
+    int ok = preflight_refuses(
+        INTEGRITY, NULL, NULL, 2,
+        "migrate: cannot check the database with PRAGMA integrity_check(1) (db exec rc=2)\n");
+
+    return ok ? 0 : 1;
+}
+
+/* The error is not cut, even with the longest path. */
+static int test_preflight_reports_what_db_exec_said(void)
+{
+    char error[MAX_PATH_LEN + 64];
+    char want[512];
+    snprintf(error, sizeof(error), "db exec: cannot open '%0*d': unable to open database file\n",
+             MAX_PATH_LEN, 0);
+    snprintf(want, sizeof(want),
+             "migrate: cannot check the database with PRAGMA integrity_check(1) (db exec rc=2)\n%s",
+             error);
+
+    return preflight_refuses(INTEGRITY, NULL, error, 2, want) ? 0 : 1;
+}
+
+static int test_preflight_reports_why_minimoni_never_ran(void)
+{
+    int ok = preflight_refuses(
+        INTEGRITY, NULL, "migrate: 'minimoni' not run: Too many open files\n", -1,
+        "migrate: cannot check the database with PRAGMA integrity_check(1) (db exec rc=-1)\n"
+        "migrate: 'minimoni' not run: Too many open files\n");
 
     return ok ? 0 : 1;
 }
@@ -610,12 +668,16 @@ static const struct test ALL_TESTS[] = {
     T(v1_fingerprint_accepts_a_v02_database),
     T(v1_fingerprint_refuses_an_extra_column),
     T(v1_fingerprint_says_a_long_schema_may_be_cut),
-    T(v1_fingerprint_refuses_when_the_schema_cannot_be_read),
+    T(v1_fingerprint_refuses_an_unreadable_schema),
     T(v1_fingerprint_reports_what_db_exec_said),
+    T(v1_fingerprint_reports_why_minimoni_never_ran),
     T(migrations_find_unknown),
     T(migrations_v0_script_bumps_user_version),
     /* preflight.c */
     T(preflight_refuses_a_damaged_database),
+    T(preflight_reports_an_unexplained_failure),
+    T(preflight_reports_what_db_exec_said),
+    T(preflight_reports_why_minimoni_never_ran),
     /* snapshot.c */
     T(snapshot_copies_through_a_temporary_file),
     T(snapshot_replaces_an_earlier_backup),
