@@ -146,19 +146,25 @@ static int do_migrate(const char *minimoni_exec, const char *db_path, int do_bac
         return 1;
     }
 
+    const struct migration *first = migrations_find(current);
+
+    if (!first) {
+        fprintf(stderr, "migrate: no migration starts from user_version=%d; refusing\n", current);
+        if (dry_run)
+            printf("status: blocked\n");
+
+        return 1;
+    }
+
     /* Only the first step's source schema is checked: each later step starts from what the previous
      * one produced. The check comes before anything is copied or written. */
     if (force) {
         fprintf(stderr, "migrate: --force given, skipping the schema fingerprint check\n");
-    } else {
-        const struct migration *first = migrations_find(current);
+    } else if (first->verify_source && first->verify_source(minimoni_exec, db_path) != 0) {
+        if (dry_run)
+            printf("status: blocked\n");
 
-        if (first && first->verify_source && first->verify_source(minimoni_exec, db_path) != 0) {
-            if (dry_run)
-                printf("status: blocked\n");
-
-            return 1; /* verify_source already printed the reason */
-        }
+        return 1; /* verify_source already printed the reason */
     }
 
     const char *target = db_path;

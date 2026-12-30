@@ -430,6 +430,47 @@ static int test_skips_a_path_that_does_not_fit(void)
 
 /* --- Tests: do_migrate --- */
 
+/* With or without a backup, --dry-run and --force, do_migrate stops after preflight and prints
+ * `reason`. */
+static int refuses_version(int version, const char *reason)
+{
+    int ok = 1;
+
+    for (int do_backup = 0; do_backup <= 1; do_backup++) {
+        for (int dry_run = 0; dry_run <= 1; dry_run++) {
+            for (int force = 0; force <= 1; force++) {
+                fresh();
+                g_version = version;
+                capture();
+                int exit_code = do_migrate("minimoni", g_db, do_backup, dry_run, force);
+                captured();
+
+                ok = ok && exit_code == 1 && strstr(g_stderr_text, reason) &&
+                     strcmp(g_stdout_text, dry_run ? "status: blocked\n" : "") == 0 &&
+                     strcmp(g_calls, "preflight metrics.db\n") == 0;
+                drop();
+            }
+        }
+    }
+
+    return ok;
+}
+
+static int test_refuses_a_version_newer_than_the_latest(void)
+{
+    int ok = refuses_version(
+        4, "migrate: database is at user_version=4, but this build only knows up to 3; refusing\n");
+
+    return ok ? 0 : 1;
+}
+
+static int test_refuses_a_version_no_migration_starts_from(void)
+{
+    int ok = refuses_version(-1, "migrate: no migration starts from user_version=-1; refusing\n");
+
+    return ok ? 0 : 1;
+}
+
 /* Only the first step's check runs. */
 static int test_migrates_when_the_fingerprint_check_passes(void)
 {
@@ -758,6 +799,8 @@ static const struct test ALL_TESTS[] = {
     T(skips_one_this_user_cannot_run),
     T(skips_a_path_that_does_not_fit),
     /* do_migrate */
+    T(refuses_a_version_newer_than_the_latest),
+    T(refuses_a_version_no_migration_starts_from),
     T(migrates_when_the_fingerprint_check_passes),
     T(refuses_when_the_fingerprint_check_fails),
     T(migrates_from_a_version_without_a_check),

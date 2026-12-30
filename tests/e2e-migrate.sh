@@ -485,20 +485,6 @@ t_fingerprint_refuses_missing_table() {
     fi
 }
 
-t_refuses_unknown_user_version() {
-    # DB at a user_version this build does not know about (e.g. someone
-    # downgraded the binary). Must refuse with exit=1, never silently roll
-    # back the schema.
-    db=$TMP/future.db
-    sqlite3 "$db" <<'SQL'
-CREATE TABLE metrics (timestamp TEXT NOT NULL);
-PRAGMA application_id = 1836019305;
-PRAGMA user_version = 99;
-SQL
-    "$MIG" --use "$MIN" "$db" >/dev/null 2>&1 && rc=0 || rc=$?
-    expect_rc "refuses user_version > latest" "$rc" 1
-}
-
 t_fingerprint_refuses_extra_column() {
     # Canonical v0.1 + one extra column is a genuine structural divergence ->
     # the structural fingerprint must reject and leave NO backup behind
@@ -790,7 +776,6 @@ t_unopenable_path_still_fails
 t_refuses_corrupted_db
 t_wrong_application_id
 t_fingerprint_refuses_missing_table
-t_refuses_unknown_user_version
 t_fingerprint_refuses_extra_column
 t_fingerprint_refuses_wrong_type
 test_dry_run_pending_migration
