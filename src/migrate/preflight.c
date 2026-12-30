@@ -41,21 +41,14 @@ static void chomp(char *s)
 /* 0 when `minimoni db exec` ran the query, with its output in `stdout_text`; 1, with the reason
  * reported, otherwise. */
 static int read_scalar(const char *minimoni_exec, const char *db_path, const char *sql,
-                       char *stdout_text, size_t stdout_size)
+                       char *stdout_text, size_t stdout_size, const char *action)
 {
-    char stderr_text[STDERR_SIZE];
-    int  result =
-        migrate_exec(minimoni_exec, db_path, sql, NULL, stdout_text, stdout_size, stderr_text);
+    if (migrate_exec(minimoni_exec, db_path, sql, NULL, stdout_text, stdout_size, action) != 0)
+        return 1;
 
-    if (result == 0) {
-        chomp(stdout_text);
-        return 0;
-    }
+    chomp(stdout_text);
 
-    fprintf(stderr, "migrate: cannot check the database with %s (db exec rc=%d)\n", sql, result);
-    fputs(stderr_text, stderr);
-
-    return 1;
+    return 0;
 }
 
 int migrate_preflight(const char *minimoni_exec, const char *db_path, int *out_version)
@@ -64,20 +57,23 @@ int migrate_preflight(const char *minimoni_exec, const char *db_path, int *out_v
 
     /* One problem is enough to refuse; the default lists up to 100, too many for stdout_text. */
     if (read_scalar(minimoni_exec, db_path, "PRAGMA integrity_check(1)", stdout_text,
-                    sizeof(stdout_text)) != 0)
+                    sizeof(stdout_text), "check the database for damage") != 0)
         return 1;
 
     if (strcmp(stdout_text, "ok") != 0) {
-        fprintf(
-            stderr,
-            "migrate: PRAGMA integrity_check failed (first problem: '%s'); refusing to migrate a damaged database\n",
-            stdout_text);
+        /* The problem can come after a line "*** in database main ***". */
+        const char *newline = stdout_text[0] == '*' ? strchr(stdout_text, '\n') : NULL;
+        const char *problem = newline ? newline + 1 : stdout_text;
+
+        fprintf(stderr, "migrate: cannot migrate a damaged database; minimoni reports '%s'\n",
+                problem);
+
         return 1;
     }
 
     /* 0 is refused too: minimoni has stamped its id on every database since v0.1. */
     if (read_scalar(minimoni_exec, db_path, "PRAGMA application_id", stdout_text,
-                    sizeof(stdout_text)) != 0)
+                    sizeof(stdout_text), "read the application_id of the database") != 0)
         return 1;
 
     long application_id = strtol(stdout_text, NULL, 10);
@@ -90,7 +86,8 @@ int migrate_preflight(const char *minimoni_exec, const char *db_path, int *out_v
 
     if (read_scalar(minimoni_exec, db_path,
                     "SELECT COUNT(*) FROM pragma_table_info('metrics') WHERE name='timestamp'",
-                    stdout_text, sizeof(stdout_text)) != 0)
+                    stdout_text, sizeof(stdout_text),
+                    "look for the table 'metrics' in the database") != 0)
         return 1;
 
     if (strtol(stdout_text, NULL, 10) != 1) {
@@ -100,8 +97,8 @@ int migrate_preflight(const char *minimoni_exec, const char *db_path, int *out_v
         return 1;
     }
 
-    if (read_scalar(minimoni_exec, db_path, "PRAGMA user_version", stdout_text,
-                    sizeof(stdout_text)) != 0)
+    if (read_scalar(minimoni_exec, db_path, "PRAGMA user_version", stdout_text, sizeof(stdout_text),
+                    "read the version of the database") != 0)
         return 1;
 
     *out_version = (int)strtol(stdout_text, NULL, 10);

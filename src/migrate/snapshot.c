@@ -37,7 +37,8 @@ static int remove_file(const char *path)
     if (unlink(path) == 0 || errno == ENOENT)
         return 0;
 
-    fprintf(stderr, "migrate: cannot remove '%s': %s\n", path, strerror(errno));
+    fprintf(stderr, "migrate: cannot remove '%s'; the system reports '%s'\n", path,
+            strerror(errno));
 
     return -1;
 }
@@ -79,20 +80,17 @@ int migrate_snapshot(const char *minimoni_exec, const char *src_path, const char
     int fd = open(partial, O_WRONLY | O_CREAT | O_EXCL, 0600);
 
     if (fd < 0) {
-        fprintf(stderr, "migrate: cannot create '%s': %s\n", partial, strerror(errno));
+        fprintf(stderr, "migrate: cannot create '%s'; the system reports '%s'\n", partial,
+                strerror(errno));
         return 1;
     }
 
     close(fd);
 
-    char stderr_text[STDERR_SIZE];
-    int  result =
-        migrate_exec(minimoni_exec, src_path, "VACUUM INTO ?1", partial, NULL, 0, stderr_text);
+    char action[COPY_PATH_SIZE + 32];
+    snprintf(action, sizeof(action), "copy the database to '%s'", dst_path);
 
-    if (result != 0) {
-        fprintf(stderr, "migrate: copying '%s' to '%s' failed (db exec rc=%d)\n", src_path, partial,
-                result);
-        fputs(stderr_text, stderr);
+    if (migrate_exec(minimoni_exec, src_path, "VACUUM INTO ?1", partial, NULL, 0, action) != 0) {
         migrate_remove_copy(partial);
 
         return 1;
@@ -106,7 +104,8 @@ int migrate_snapshot(const char *minimoni_exec, const char *src_path, const char
     }
 
     if (rename(partial, dst_path) != 0) {
-        fprintf(stderr, "migrate: cannot replace '%s': %s\n", dst_path, strerror(errno));
+        fprintf(stderr, "migrate: cannot replace '%s'; the system reports '%s'\n", dst_path,
+                strerror(errno));
         unlink(partial);
 
         return 1;

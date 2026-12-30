@@ -197,7 +197,6 @@ static int do_migrate(const char *minimoni_exec, const char *db_path, int do_bac
         /* An interrupted dry run leaves its copy, whose space this one may need. */
         if (migrate_remove_copy(copy_path) != 0 ||
             migrate_snapshot(minimoni_exec, db_path, copy_path) != 0) {
-            fprintf(stderr, "migrate: dry-run copy failed\n");
             printf("status: blocked\n");
 
             return 1;
@@ -235,14 +234,12 @@ static int do_migrate(const char *minimoni_exec, const char *db_path, int do_bac
         fprintf(stderr, "migrate: %sapplying v%d -> v%d\n", dry_run ? "dry-run, " : "",
                 migration->from_version, migration->to_version);
 
-        char stderr_text[STDERR_SIZE];
-        result = migrate_exec(minimoni_exec, target, migration->script, NULL, NULL, 0, stderr_text);
+        char action[64];
+        snprintf(action, sizeof(action), "upgrade the database from v%d to v%d",
+                 migration->from_version, migration->to_version);
+        result = migrate_exec(minimoni_exec, target, migration->script, NULL, NULL, 0, action);
 
         if (result != 0) {
-            fprintf(stderr, "migrate: v%d -> v%d failed (db exec rc=%d)\n", migration->from_version,
-                    migration->to_version, result);
-            fputs(stderr_text, stderr);
-
             failed = migration;
             exit_code = 2;
             break;
@@ -261,7 +258,6 @@ static int do_migrate(const char *minimoni_exec, const char *db_path, int do_bac
             return 0;
         }
 
-        fprintf(stderr, "migrate: dry-run found the migration would fail\n");
         printf("status: blocked\n");
 
         return 1;
@@ -269,6 +265,7 @@ static int do_migrate(const char *minimoni_exec, const char *db_path, int do_bac
 
     if (exit_code != 0) {
         report_applied(start_version, current, failed, result);
+
         if (do_backup)
             fprintf(stderr, "migrate: the database as this run found it is at %s\n", copy_path);
 

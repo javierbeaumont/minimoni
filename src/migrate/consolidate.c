@@ -129,8 +129,6 @@ int migrate_consolidate_and_vacuum(const char *minimoni_exec, const char *db_pat
         return 2;
     }
 
-    char stderr_text[STDERR_SIZE];
-
     /* The first pass folds the whole backlog; the others, only what has come due since. */
     fprintf(stderr, "migrate: consolidating tiers\n");
     for (size_t i = 0; i < NUM_TIER_TRANSITIONS + 3; i++) {
@@ -142,11 +140,8 @@ int migrate_consolidate_and_vacuum(const char *minimoni_exec, const char *db_pat
             return 2;
         }
 
-        int result = migrate_exec(minimoni_exec, db_path, sql, NULL, NULL, 0, stderr_text);
-
-        if (result != 0) {
-            fprintf(stderr, "migrate: consolidate failed (db exec rc=%d)\n", result);
-            fputs(stderr_text, stderr);
+        if (migrate_exec(minimoni_exec, db_path, sql, NULL, NULL, 0, "consolidate the tiers") !=
+            0) {
             free(sql);
 
             return 2;
@@ -158,14 +153,8 @@ int migrate_consolidate_and_vacuum(const char *minimoni_exec, const char *db_pat
     /* VACUUM returns to the filesystem the pages the consolidation freed. It cannot run inside a
      * transaction. */
     fprintf(stderr, "migrate: VACUUM\n");
-    int result = migrate_exec(minimoni_exec, db_path, "VACUUM", NULL, NULL, 0, stderr_text);
+    int result =
+        migrate_exec(minimoni_exec, db_path, "VACUUM", NULL, NULL, 0, "compact the database");
 
-    if (result != 0) {
-        fprintf(stderr, "migrate: VACUUM failed (db exec rc=%d)\n", result);
-        fputs(stderr_text, stderr);
-
-        return 2;
-    }
-
-    return 0;
+    return result == 0 ? 0 : 2;
 }

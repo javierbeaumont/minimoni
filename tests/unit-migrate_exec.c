@@ -181,40 +181,61 @@ static void fresh(void)
     g_waits = 0;
 }
 
+static FILE *g_report;      /* where stderr goes while migrate_exec runs */
+static int   g_stderr = -1; /* a copy of stderr */
+
 /* A hang ends the run with a reason. */
 static void hung(int signal_number)
 {
     (void)signal_number;
     static const char msg[] = "  migrate_exec did not return within 20 s\n";
-    write(STDERR_FILENO, msg, sizeof(msg) - 1);
+    write(g_stderr, msg, sizeof(msg) - 1);
     _exit(1);
 }
 
-/* migrate_exec gives `want_result`, g_child_stdout and `want_stderr`, and closes every pipe. */
-static int ends_with(int want_result, const char *want_stderr)
+/* migrate_exec gives `want_result` and `want_stdout`, reports only `want_report` and closes every
+ * pipe. */
+static int gives(int want_result, const char *want_stdout, const char *want_report)
 {
     char stdout_text[8] = "stale";
-    char stderr_text[STDERR_SIZE];
-    memset(stderr_text, 'x', sizeof(stderr_text));
+    char report[STDERR_SIZE * 2];
+    rewind(g_report);
+
+    if (ftruncate(fileno(g_report), 0) != 0 || dup2(fileno(g_report), STDERR_FILENO) < 0)
+        fail("stderr not captured");
+
     alarm(20);
     int result = migrate_exec("minimoni", "db", "SELECT 1", NULL, stdout_text, sizeof(stdout_text),
-                              stderr_text);
+                              "read the schema");
     alarm(0);
 
-    return result == want_result && strcmp(stdout_text, g_child_stdout) == 0 &&
-           strcmp(stderr_text, want_stderr) == 0 && all_closed();
+    dup2(g_stderr, STDERR_FILENO);
+    rewind(g_report);
+    size_t len = fread(report, 1, sizeof(report) - 1, g_report);
+    report[len] = '\0';
+
+    return result == want_result && strcmp(stdout_text, want_stdout) == 0 &&
+           strcmp(report, want_report) == 0 && all_closed();
 }
 
-/* --- Tests: migrate_exec --- */
+/* The same for a failure of the system, whose errno is `error_number`. */
+static int system_fails(int want_result, const char *what, int error_number)
+{
+    char want[256];
+    snprintf(want, sizeof(want), "migrate: cannot %s 'minimoni'; the system reports '%s'\n", what,
+             strerror(error_number));
+
+    return gives(want_result, g_child_stdout, want);
+}
+
+/* --- Tests: a failure of the system --- */
 
 static int fails_after(int pipes)
 {
-    char want[256];
-    snprintf(want, sizeof(want), "migrate: 'minimoni' not run: %s\n", strerror(EMFILE));
     fresh();
     g_pipes_left = pipes;
 
-    return ends_with(-1, want) ? 0 : 1;
+    return system_fails(-1, "run", EMFILE) ? 0 : 1;
 }
 
 static int test_reports_why_the_first_pipe_failed(void) { return fails_after(0); }
@@ -240,86 +261,54 @@ static int test_closes_a_pipe_end_on_descriptor_0(void)
 
 static int test_reports_why_fcntl_failed(void)
 {
-    char want[256];
-    snprintf(want, sizeof(want), "migrate: 'minimoni' not run: %s\n", strerror(EINVAL));
     fresh();
     g_fcntl_fails = 1;
 
-    return ends_with(-1, want) ? 0 : 1;
+    return system_fails(-1, "run", EINVAL) ? 0 : 1;
 }
 
 static int test_reports_why_fork_failed(void)
 {
-    char want[256];
-    snprintf(want, sizeof(want), "migrate: 'minimoni' not run: %s\n", strerror(EAGAIN));
     fresh();
     g_child_stderr = NULL;
 
-    return ends_with(-1, want) ? 0 : 1;
+    return system_fails(-1, "run", EAGAIN) ? 0 : 1;
 }
 
 /* The child is still waited for. */
 static int test_reports_why_exec_failed(void)
 {
-    char want[256];
-    snprintf(want, sizeof(want), "migrate: 'minimoni' not run: %s\n", strerror(ENOENT));
     fresh();
     g_exec_errno = ENOENT;
     g_wait_status = EXITED(127);
 
-    return ends_with(-2, want) && g_waits == 1 ? 0 : 1;
+    return system_fails(-2, "run", ENOENT) && g_waits == 1 ? 0 : 1;
 }
 
 static int test_reports_why_exec_failed_whatever_else_fails(void)
 {
-    char want[256];
-    snprintf(want, sizeof(want), "migrate: 'minimoni' not run: %s\n", strerror(ENOENT));
     fresh();
     g_exec_errno = ENOENT;
     g_poll_errno = ENOMEM;
     g_wait_status = -1;
 
-    return ends_with(-2, want) && g_waits == 1 ? 0 : 1;
-}
-
-static int test_returns_127_from_a_program_that_ran(void)
-{
-    fresh();
-    g_child_stderr = "oops\n";
-    g_wait_status = EXITED(127);
-
-    return ends_with(127, "oops\n") ? 0 : 1;
+    return system_fails(-2, "run", ENOENT) && g_waits == 1 ? 0 : 1;
 }
 
 /* A program still writing when its pipes close dies of SIGPIPE. */
 static int test_reports_why_poll_failed(void)
 {
-    char want[256];
-    snprintf(want, sizeof(want), "migrate: the output of 'minimoni' could not be read: %s\n",
-             strerror(ENOMEM));
     fresh();
     g_child_stderr = "oops\n";
     g_poll_errno = ENOMEM;
     g_wait_status = SIGPIPE;
 
-    return ends_with(-4, want) && g_waits == 1 ? 0 : 1;
-}
-
-static int test_reads_on_after_an_interrupted_poll(void)
-{
-    fresh();
-    g_child_stderr = "oops\n";
-    g_poll_errno = EINTR;
-
-    return ends_with(0, "oops\n") ? 0 : 1;
+    return system_fails(-4, "read the output of", ENOMEM) && g_waits == 1 ? 0 : 1;
 }
 
 /* The program exits 0, but its output may not be whole. */
 static int test_reports_why_a_read_failed(void)
 {
-    char want[256];
-    snprintf(want, sizeof(want), "oops\nmigrate: the output of 'minimoni' could not be read: %s\n",
-             strerror(EIO));
     int ok = 1;
 
     /* stdout_pipe, then stderr_pipe. */
@@ -330,101 +319,127 @@ static int test_reports_why_a_read_failed(void)
         g_failing_pipe = failing_pipe;
         g_read_errno = EIO;
 
-        ok = ok && ends_with(-4, want) && g_waits == 1;
+        ok = ok && system_fails(-4, "read the output of", EIO) && g_waits == 1;
     }
 
     return ok ? 0 : 1;
 }
 
-static int test_cuts_a_long_stdout(void)
-{
-    char stdout_text[8];
-    char stderr_text[STDERR_SIZE];
-    fresh();
-    g_child_stdout = "123456789";
-    alarm(20);
-    int result = migrate_exec("minimoni", "db", "SELECT 1", NULL, stdout_text, sizeof(stdout_text),
-                              stderr_text);
-    alarm(0);
-
-    return result == 0 && strcmp(stdout_text, "1234567") == 0 && all_closed() ? 0 : 1;
-}
-
 static int test_reports_why_waitpid_failed(void)
 {
-    char want[256];
-    snprintf(want, sizeof(want), "oops\nmigrate: 'minimoni' could not be waited for: %s\n",
-             strerror(ECHILD));
     fresh();
     g_child_stderr = "oops\n";
     g_wait_status = -1;
 
-    return ends_with(-4, want) ? 0 : 1;
+    return system_fails(-4, "wait for", ECHILD) ? 0 : 1;
 }
 
-static int test_reports_the_signal_that_killed_the_child(void)
+/* --- Tests: what the program did --- */
+
+/* The program writes `child_stderr` and ends with `wait_status`: migrate_exec gives `want_result`
+ * and reports a line that ends with `want`. */
+static int program_fails(const char *child_stderr, int wait_status, int want_result,
+                         const char *want)
+{
+    char want_report[STDERR_SIZE * 2];
+    snprintf(want_report, sizeof(want_report), "migrate: cannot read the schema; minimoni %s\n",
+             want);
+    fresh();
+    g_child_stderr = child_stderr;
+    g_wait_status = wait_status;
+
+    return gives(want_result, "", want_report);
+}
+
+static int test_reports_nothing_when_the_program_exits_0(void)
 {
     fresh();
-    g_child_stderr = "oops\n";
-    g_wait_status = DUMPED(SIGSEGV);
+    g_child_stdout = "row\n";
+    g_child_stderr = "a warning\n";
 
-    return ends_with(-3, "oops\nmigrate: 'minimoni' killed by signal 11\n") ? 0 : 1;
+    return gives(0, "row\n", "") ? 0 : 1;
 }
 
-/* --- Tests: report --- */
-
-#define REASON "migrate: 'minimoni' killed by signal 9\n"
-
-/* report() turns `before` into `want`. */
-static int report_gives(const char *before, const char *want)
+static int test_cuts_a_long_stdout(void)
 {
-    char text[STDERR_SIZE];
-    snprintf(text, sizeof(text), "%s", before);
-    report(text, strlen(text), "%s", REASON);
+    fresh();
+    g_child_stdout = "123456789";
 
-    return strcmp(text, want) == 0;
+    return gives(0, "1234567", "") ? 0 : 1;
 }
 
-static int test_report_puts_the_reason_on_a_line_of_its_own(void)
+static int test_reads_on_after_an_interrupted_poll(void)
 {
-    return report_gives("x", "x\n" REASON) ? 0 : 1;
+    fresh();
+    g_child_stdout = "row\n";
+    g_poll_errno = EINTR;
+
+    return gives(0, "row\n", "") ? 0 : 1;
 }
 
-static int test_report_adds_no_blank_line(void)
+static int test_reports_an_error_of_db_exec(void)
 {
-    return report_gives("oops\n", "oops\n" REASON) ? 0 : 1;
+    int ok = program_fails("db exec: cannot open 'db': unable to open database file\n", EXITED(2),
+                           2, "reports 'cannot open 'db': unable to open database file'") &&
+             program_fails("db exec: error at statement 1: disk full\n", EXITED(1), 1,
+                           "reports 'disk full'") &&
+             program_fails("db exec: error at statement 12: disk full\n", EXITED(1), 1,
+                           "reports 'error at statement 12: disk full'");
+
+    return ok ? 0 : 1;
 }
 
-/* With the longest path and any errno, the longest reason stays whole after 128 bytes of text. */
-static int test_report_cuts_the_text_to_fit_the_reason(void)
+static int test_reports_a_whole_error_about_the_longest_path(void)
 {
-    char path[MAX_PATH_LEN + 1];
-    char before[STDERR_SIZE];
-    memset(path, 'p', sizeof(path) - 1);
-    path[sizeof(path) - 1] = '\0';
-    memset(before, 'x', sizeof(before) - 1);
-    before[sizeof(before) - 1] = '\0';
+    static const char FORMAT[] = "%scannot open '%0*d': unable to open database file%s";
+    char              child_stderr[STDERR_SIZE];
+    char              want[STDERR_SIZE];
+    snprintf(child_stderr, sizeof(child_stderr), FORMAT, "db exec: ", MAX_PATH_LEN, 0, "\n");
+    snprintf(want, sizeof(want), FORMAT, "reports '", MAX_PATH_LEN, 0, "'");
 
-    for (int number = 1; number <= EHWPOISON; number++) {
-        char text[STDERR_SIZE];
-        char want[STDERR_SIZE * 2];
-        memcpy(text, before, sizeof(text));
-        report(text, strlen(text), "migrate: the output of '%s' could not be read: %s\n", path,
-               strerror(number));
-        snprintf(want, sizeof(want), "%.128s\nmigrate: the output of '%s' could not be read: %s\n",
-                 before, path, strerror(number));
+    return program_fails(child_stderr, EXITED(2), 2, want) ? 0 : 1;
+}
 
-        if (strcmp(text, want) != 0)
-            return 1;
-    }
+static int test_reports_an_error_of_another_program(void)
+{
+    return program_fails("oops", EXITED(127), 127, "reports 'oops'") ? 0 : 1;
+}
 
-    return 0;
+static int test_reports_several_lines_in_one(void)
+{
+    return program_fails("one\ntwo\nthree\n", EXITED(1), 1, "reports 'one two three'") ? 0 : 1;
+}
+
+static int test_cuts_a_long_error(void)
+{
+    char child_stderr[STDERR_SIZE + 2];
+    char want[STDERR_SIZE + 32];
+    snprintf(child_stderr, sizeof(child_stderr), "%0*d\n", STDERR_SIZE, 0);
+    snprintf(want, sizeof(want), "reports '%0*d'", STDERR_SIZE - 1, 0);
+
+    return program_fails(child_stderr, EXITED(1), 1, want) ? 0 : 1;
+}
+
+static int test_reports_the_code_of_a_silent_exit(void)
+{
+    int ok = program_fails("", EXITED(5), 5, "exited with code 5 and no message") &&
+             program_fails("\n\n", EXITED(5), 5, "exited with code 5 and no message");
+
+    return ok ? 0 : 1;
+}
+
+static int test_reports_the_signal_that_killed_the_program(void)
+{
+    int ok = program_fails("", DUMPED(SIGSEGV), -3, "was killed by signal 11") &&
+             program_fails("oops\n", SIGKILL, -3, "was killed by signal 9 after reporting 'oops'");
+
+    return ok ? 0 : 1;
 }
 
 /* --- Runner --- */
 
 static const struct test ALL_TESTS[] = {
-    /* migrate_exec */
+    /* a failure of the system */
     T(reports_why_the_first_pipe_failed),
     T(reports_why_the_second_pipe_failed),
     T(reports_why_the_third_pipe_failed),
@@ -433,21 +448,30 @@ static const struct test ALL_TESTS[] = {
     T(reports_why_fork_failed),
     T(reports_why_exec_failed),
     T(reports_why_exec_failed_whatever_else_fails),
-    T(returns_127_from_a_program_that_ran),
     T(reports_why_poll_failed),
-    T(reads_on_after_an_interrupted_poll),
     T(reports_why_a_read_failed),
-    T(cuts_a_long_stdout),
     T(reports_why_waitpid_failed),
-    T(reports_the_signal_that_killed_the_child),
-    /* report */
-    T(report_puts_the_reason_on_a_line_of_its_own),
-    T(report_adds_no_blank_line),
-    T(report_cuts_the_text_to_fit_the_reason),
+    /* what the program did */
+    T(reports_nothing_when_the_program_exits_0),
+    T(cuts_a_long_stdout),
+    T(reads_on_after_an_interrupted_poll),
+    T(reports_an_error_of_db_exec),
+    T(reports_a_whole_error_about_the_longest_path),
+    T(reports_an_error_of_another_program),
+    T(reports_several_lines_in_one),
+    T(cuts_a_long_error),
+    T(reports_the_code_of_a_silent_exit),
+    T(reports_the_signal_that_killed_the_program),
 };
 
 int main(void)
 {
+    g_report = tmpfile();
+    g_stderr = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 10);
+
+    if (!g_report || g_stderr < 0)
+        fail("stderr cannot be captured");
+
     signal(SIGALRM, hung);
 
     return run_tests(ALL_TESTS, sizeof(ALL_TESTS) / sizeof(ALL_TESTS[0]));

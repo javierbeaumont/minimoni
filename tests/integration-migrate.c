@@ -38,10 +38,9 @@
 
 #include "../src/migrate/exec.c"
 
-static char g_child[64];
-
-/* Where hung() writes: a copy of stderr, since a test closes 2. */
-static int g_stderr = -1;
+static char  g_child[64];
+static FILE *g_report;      /* where stderr goes while migrate_exec runs */
+static int   g_stderr = -1; /* a copy of stderr */
 
 /* Write the shell script migrate_exec runs in minimoni's place. Returns 0, or -1. */
 static int write_child(const char *body)
@@ -79,6 +78,42 @@ static void hung(int signal_number)
     _exit(1);
 }
 
+/* Sends stderr to an empty g_report. */
+static void capture(void)
+{
+    rewind(g_report);
+
+    if (ftruncate(fileno(g_report), 0) != 0 || dup2(fileno(g_report), STDERR_FILENO) < 0)
+        fail("stderr not captured");
+}
+
+/* Puts stderr back and returns what went to it since capture(). */
+static const char *captured(void)
+{
+    static char text[STDERR_SIZE * 2];
+    dup2(g_stderr, STDERR_FILENO);
+    rewind(g_report);
+    size_t len = fread(text, 1, sizeof(text) - 1, g_report);
+    text[len] = '\0';
+
+    return text;
+}
+
+/* migrate_exec on `program` gives `want_result` and `want_stdout`, reporting only `want_report`. */
+static int gives(const char *program, int want_result, const char *want_stdout,
+                 const char *want_report)
+{
+    char stdout_text[64];
+    capture();
+    alarm(20);
+    int result = migrate_exec(program, "db", "SELECT 1", NULL, stdout_text, sizeof(stdout_text),
+                              "read the schema");
+    alarm(0);
+
+    return strcmp(captured(), want_report) == 0 && result == want_result &&
+           strcmp(stdout_text, want_stdout) == 0;
+}
+
 /* The child fills the stderr pipe while its stdout stays open: both pipes are read at once, so
  * neither side waits on the other. 128 KiB is twice the default Linux pipe capacity. */
 static int test_reads_both_pipes_at_once(void)
@@ -86,38 +121,33 @@ static int test_reads_both_pipes_at_once(void)
     if (write_child("echo row\nhead -c 131072 /dev/zero | tr '\\000' x >&2\nexit 1") != 0)
         return 1;
 
-    char stdout_text[64];
-    char stderr_text[STDERR_SIZE];
-    alarm(20);
-    int result = migrate_exec(g_child, "db", "SELECT 1", NULL, stdout_text, sizeof(stdout_text),
-                              stderr_text);
-    alarm(0);
+    char error[STDERR_SIZE];
+    char want[STDERR_SIZE + 64];
+    memset(error, 'x', sizeof(error) - 1);
+    error[sizeof(error) - 1] = '\0';
+    snprintf(want, sizeof(want), "migrate: cannot read the schema; minimoni reports '%s'\n", error);
 
-    return result == 1 && strcmp(stdout_text, "row\n") == 0 &&
-                   strlen(stderr_text) == sizeof(stderr_text) - 1 && stderr_text[0] == 'x'
-               ? 0
-               : 1;
+    return gives(g_child, 1, "row\n", want) ? 0 : 1;
 }
 
 /* A child that fills the stdout pipe blocks until migrate_exec reads it. */
 static int test_reads_the_stdout_it_drops(void)
 {
-    if (write_child("head -c 131072 /dev/zero\nexit 1") != 0)
+    if (write_child("head -c 131072 /dev/zero") != 0)
         return 1;
 
-    char stderr_text[STDERR_SIZE];
     alarm(20);
-    int result = migrate_exec(g_child, "db", "SELECT 1", NULL, NULL, 0, stderr_text);
+    int result = migrate_exec(g_child, "db", "SELECT 1", NULL, NULL, 0, "read the schema");
     alarm(0);
 
-    return result == 1 && stderr_text[0] == '\0' ? 0 : 1;
+    return result == 0 ? 0 : 1;
 }
 
-/* Returns 0 if the program's stderr is captured and its descriptors below 64 are this process's
+/* Returns 0 if the program can write to its stderr and its descriptors below 64 are this process's
  * inheritable ones, the pipes on 1 and 2, and the lowest free one, which ls opens to list them. */
 static int check_program_fds(void)
 {
-    if (write_child("echo oops >&2\nexec ls /proc/self/fd") != 0)
+    if (write_child("echo oops >&2 || exit 1\nexec ls /proc/self/fd") != 0)
         return 1;
 
     uint64_t want =
@@ -125,10 +155,9 @@ static int check_program_fds(void)
     want |= want + 1;
 
     char stdout_text[4096];
-    char stderr_text[STDERR_SIZE];
     alarm(20);
     int result = migrate_exec(g_child, "db", "SELECT 1", NULL, stdout_text, sizeof(stdout_text),
-                              stderr_text);
+                              "list the descriptors");
     alarm(0);
 
     uint64_t seen = 0;
@@ -143,10 +172,11 @@ static int check_program_fds(void)
             seen |= UINT64_C(1) << fd;
     }
 
-    return result == 0 && seen == want && strcmp(stderr_text, "oops\n") == 0 ? 0 : 1;
+    return result == 0 && seen == want ? 0 : 1;
 }
 
-/* With descriptors 0 to 2 open or closed in every combination: pipe() hands out the closed ones. */
+/* With descriptors 0 to 2 open or closed in every combination: pipe() hands out the closed ones.
+ * Nothing the program writes reaches this process's stderr. */
 static int test_gives_the_program_only_its_pipe_ends(void)
 {
     int saved[3];
@@ -162,6 +192,8 @@ static int test_gives_the_program_only_its_pipe_ends(void)
     }
 
     for (int closed = 0; closed < 8 && !failed; closed++) {
+        capture();
+
         for (int fd = 0; fd < 3; fd++) {
             if (closed & (1 << fd))
                 close(fd);
@@ -174,6 +206,8 @@ static int test_gives_the_program_only_its_pipe_ends(void)
                 dup2(saved[fd], fd);
         }
 
+        failed = captured()[0] != '\0' || failed;
+
         if (failed)
             printf("closed descriptors, as a bit set: %d. ", closed);
     }
@@ -184,20 +218,16 @@ static int test_gives_the_program_only_its_pipe_ends(void)
     return failed;
 }
 
-/* A child that outlived its failed exec would print the rest of this suite into stdout_text. */
+/* A child that outlived its failed exec would print the rest of this suite into migrate_exec's
+ * stdout_text. */
 static int test_reports_why_exec_failed(void)
 {
-    const char *missing = "/nonexistent/minimoni";
-    char        stdout_text[64];
-    char        stderr_text[STDERR_SIZE];
-    char        want[256];
-    alarm(20);
-    int result = migrate_exec(missing, "db", "SELECT 1", NULL, stdout_text, sizeof(stdout_text),
-                              stderr_text);
-    alarm(0);
-    snprintf(want, sizeof(want), "migrate: '%s' not run: %s\n", missing, strerror(ENOENT));
+    char want[256];
+    snprintf(want, sizeof(want),
+             "migrate: cannot run '/nonexistent/minimoni'; the system reports '%s'\n",
+             strerror(ENOENT));
 
-    return result == -2 && stdout_text[0] == '\0' && strcmp(stderr_text, want) == 0 ? 0 : 1;
+    return gives("/nonexistent/minimoni", -2, "", want) ? 0 : 1;
 }
 
 /* A shell exits 127 for a command it cannot find. */
@@ -206,14 +236,10 @@ static int test_returns_127_from_a_program_that_ran(void)
     if (write_child("exit 127") != 0)
         return 1;
 
-    char stdout_text[64];
-    char stderr_text[STDERR_SIZE];
-    alarm(20);
-    int result = migrate_exec(g_child, "db", "SELECT 1", NULL, stdout_text, sizeof(stdout_text),
-                              stderr_text);
-    alarm(0);
-
-    return result == 127 ? 0 : 1;
+    return gives(g_child, 127, "",
+                 "migrate: cannot read the schema; minimoni exited with code 127 and no message\n")
+               ? 0
+               : 1;
 }
 
 /* With SIGCHLD ignored, the kernel reaps the child before waitpid can. */
@@ -222,19 +248,14 @@ static int test_reports_why_waitpid_failed(void)
     if (write_child("echo oops >&2") != 0)
         return 1;
 
-    char stdout_text[64];
-    char stderr_text[STDERR_SIZE];
     char want[256];
+    snprintf(want, sizeof(want), "migrate: cannot wait for '%s'; the system reports '%s'\n",
+             g_child, strerror(ECHILD));
     signal(SIGCHLD, SIG_IGN);
-    alarm(20);
-    int result = migrate_exec(g_child, "db", "SELECT 1", NULL, stdout_text, sizeof(stdout_text),
-                              stderr_text);
-    alarm(0);
+    int ok = gives(g_child, -4, "", want);
     signal(SIGCHLD, SIG_DFL);
-    snprintf(want, sizeof(want), "oops\nmigrate: '%s' could not be waited for: %s\n", g_child,
-             strerror(ECHILD));
 
-    return result == -4 && strcmp(stderr_text, want) == 0 ? 0 : 1;
+    return ok ? 0 : 1;
 }
 
 static int test_reports_the_signal_that_killed_the_child(void)
@@ -242,16 +263,11 @@ static int test_reports_the_signal_that_killed_the_child(void)
     if (write_child("echo oops >&2\nkill -KILL $$") != 0)
         return 1;
 
-    char stdout_text[64];
-    char stderr_text[STDERR_SIZE];
-    char want[256];
-    alarm(20);
-    int result = migrate_exec(g_child, "db", "SELECT 1", NULL, stdout_text, sizeof(stdout_text),
-                              stderr_text);
-    alarm(0);
-    snprintf(want, sizeof(want), "oops\nmigrate: '%s' killed by signal %d\n", g_child, SIGKILL);
-
-    return result == -3 && strcmp(stderr_text, want) == 0 ? 0 : 1;
+    return gives(
+               g_child, -3, "",
+               "migrate: cannot read the schema; minimoni was killed by signal 9 after reporting 'oops'\n")
+               ? 0
+               : 1;
 }
 
 /* --- Runner --- */
@@ -270,9 +286,10 @@ int main(void)
 {
     snprintf(g_child, sizeof(g_child), "/tmp/minimoni-int-migrate-%d.sh", getpid());
     g_stderr = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 10);
+    g_report = tmpfile();
 
-    if (g_stderr < 0)
-        fail("stderr not saved");
+    if (g_stderr < 0 || !g_report)
+        fail("stderr cannot be captured");
 
     signal(SIGALRM, hung);
 

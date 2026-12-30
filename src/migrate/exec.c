@@ -26,11 +26,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
-#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+/* Fits an error of `minimoni db exec` about the longest path. */
+#define STDERR_SIZE 512
 
 /* One captured stream: up to capacity - 1 bytes are kept, the rest is read and dropped. */
 struct sink {
@@ -102,56 +104,65 @@ static int drain_both(int stdout_fd, struct sink *stdout_sink, int stderr_fd,
     return failed_errno;
 }
 
-/* Fits the longest reason report() writes, with the longest path. */
-#define REASON_SIZE (MAX_PATH_LEN + 128)
-
-/* Writes the reason, a whole line, after the `len` bytes `text` holds, cutting their end to make
- * room. */
-[[gnu::format(printf, 3, 4)]] static void report(char text[STDERR_SIZE], size_t len,
-                                                 const char *fmt, ...)
+static const char *skip_prefix(const char *text, const char *prefix)
 {
-    if (len > STDERR_SIZE - REASON_SIZE - 1)
-        len = STDERR_SIZE - REASON_SIZE - 1;
+    size_t len = strlen(prefix);
 
-    if (len > 0 && text[len - 1] != '\n')
-        text[len++] = '\n';
+    return strncmp(text, prefix, len) == 0 ? text + len : text;
+}
 
-    va_list args;
-    va_start(args, fmt);
-    vsnprintf(text + len, STDERR_SIZE - len, fmt, args);
-    va_end(args);
+/* Reports in one line why the child could not do `action`. `text` is what it wrote to stderr; the
+ * number of the statement that failed is kept only past the first. */
+static void report_child(const char *action, int status, char *text)
+{
+    size_t len = strlen(text);
+
+    while (len > 0 && text[len - 1] == '\n')
+        text[--len] = '\0';
+
+    for (char *newline = strchr(text, '\n'); newline; newline = strchr(newline, '\n'))
+        *newline = ' ';
+
+    const char *error = skip_prefix(skip_prefix(text, "db exec: "), "error at statement 1: ");
+
+    if (WIFEXITED(status) && error[0] != '\0')
+        fprintf(stderr, "migrate: cannot %s; minimoni reports '%s'\n", action, error);
+    else if (WIFEXITED(status))
+        fprintf(stderr, "migrate: cannot %s; minimoni exited with code %d and no message\n", action,
+                WEXITSTATUS(status));
+    else if (error[0] != '\0')
+        fprintf(stderr,
+                "migrate: cannot %s; minimoni was killed by signal %d after reporting '%s'\n",
+                action, WTERMSIG(status), error);
+    else
+        fprintf(stderr, "migrate: cannot %s; minimoni was killed by signal %d\n", action,
+                WTERMSIG(status));
 }
 
 int migrate_exec(const char *minimoni_exec, const char *db_path, const char *sql, const char *value,
-                 char *stdout_text, size_t stdout_size, char stderr_text[STDERR_SIZE])
+                 char *stdout_text, size_t stdout_size, const char *action)
 {
     if (stdout_size > 0)
         stdout_text[0] = '\0';
-
-    stderr_text[0] = '\0';
 
     /* A successful exec closes exec_pipe's write end; a failed one writes its errno there. */
     int stdout_pipe[2] = {-1, -1};
     int stderr_pipe[2] = {-1, -1};
     int exec_pipe[2] = {-1, -1};
 
-    if (pipe(stdout_pipe) != 0 || pipe(stderr_pipe) != 0 || pipe(exec_pipe) != 0 ||
-        fcntl(exec_pipe[1], F_SETFD, FD_CLOEXEC) != 0) {
-        report(stderr_text, 0, "migrate: '%s' not run: %s\n", minimoni_exec, strerror(errno));
-        close_pipe(stdout_pipe);
-        close_pipe(stderr_pipe);
-        close_pipe(exec_pipe);
+    pid_t pid = -1;
 
-        return -1;
-    }
-
-    pid_t pid = fork();
+    if (pipe(stdout_pipe) == 0 && pipe(stderr_pipe) == 0 && pipe(exec_pipe) == 0 &&
+        fcntl(exec_pipe[1], F_SETFD, FD_CLOEXEC) == 0)
+        pid = fork();
 
     if (pid < 0) {
-        report(stderr_text, 0, "migrate: '%s' not run: %s\n", minimoni_exec, strerror(errno));
+        int run_errno = errno;
         close_pipe(stdout_pipe);
         close_pipe(stderr_pipe);
         close_pipe(exec_pipe);
+        fprintf(stderr, "migrate: cannot run '%s'; the system reports '%s'\n", minimoni_exec,
+                strerror(run_errno));
 
         return -1;
     }
@@ -170,16 +181,11 @@ int migrate_exec(const char *minimoni_exec, const char *db_path, const char *sql
                 close(ends[i]);
         }
 
-        char *argv[7];
-        int   argc = 0;
-        argv[argc++] = (char *)minimoni_exec;
-        argv[argc++] = (char *)"db";
-        argv[argc++] = (char *)"exec";
-        argv[argc++] = (char *)db_path;
-        argv[argc++] = (char *)sql;
-        if (value)
-            argv[argc++] = (char *)value;
-        argv[argc] = NULL;
+        /* A NULL `value` ends the arguments. */
+        char *argv[] = {
+            (char *)minimoni_exec, (char *)"db",  (char *)"exec", (char *)db_path,
+            (char *)sql,           (char *)value, NULL,
+        };
 
         execvp(minimoni_exec, argv);
 
@@ -195,7 +201,8 @@ int migrate_exec(const char *minimoni_exec, const char *db_path, const char *sql
     close(exec_pipe[1]);
 
     struct sink stdout_sink = {.text = stdout_text, .capacity = stdout_size};
-    struct sink stderr_sink = {.text = stderr_text, .capacity = STDERR_SIZE};
+    char        stderr_text[STDERR_SIZE] = "";
+    struct sink stderr_sink = {.text = stderr_text, .capacity = sizeof(stderr_text)};
 
     int read_errno = drain_both(stdout_pipe[0], &stdout_sink, stderr_pipe[0], &stderr_sink);
 
@@ -211,29 +218,28 @@ int migrate_exec(const char *minimoni_exec, const char *db_path, const char *sql
     int   wait_errno = errno;
 
     if (errno_len == (ssize_t)sizeof(exec_errno)) {
-        report(stderr_text, stderr_sink.len, "migrate: '%s' not run: %s\n", minimoni_exec,
-               strerror(exec_errno));
+        fprintf(stderr, "migrate: cannot run '%s'; the system reports '%s'\n", minimoni_exec,
+                strerror(exec_errno));
         return -2;
     }
 
     /* Checked before the signal: closing a pipe not read to its end can kill the child. */
     if (read_errno != 0) {
-        report(stderr_text, stderr_sink.len, "migrate: the output of '%s' could not be read: %s\n",
-               minimoni_exec, strerror(read_errno));
+        fprintf(stderr, "migrate: cannot read the output of '%s'; the system reports '%s'\n",
+                minimoni_exec, strerror(read_errno));
         return -4;
     }
 
     if (waited_pid < 0) {
-        report(stderr_text, stderr_sink.len, "migrate: '%s' could not be waited for: %s\n",
-               minimoni_exec, strerror(wait_errno));
+        fprintf(stderr, "migrate: cannot wait for '%s'; the system reports '%s'\n", minimoni_exec,
+                strerror(wait_errno));
         return -4;
     }
 
-    if (!WIFEXITED(status)) {
-        report(stderr_text, stderr_sink.len, "migrate: '%s' killed by signal %d\n", minimoni_exec,
-               WTERMSIG(status));
-        return -3;
-    }
+    int result = WIFEXITED(status) ? WEXITSTATUS(status) : -3;
 
-    return WEXITSTATUS(status);
+    if (result != 0)
+        report_child(action, status, stderr_text);
+
+    return result;
 }
