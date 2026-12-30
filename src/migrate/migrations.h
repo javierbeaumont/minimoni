@@ -26,21 +26,15 @@
 
 /* One migration step in the user_version chain.
  *
- * `script` is a complete multi-statement SQL string passed verbatim to
- * `minimoni db exec`. It MUST start with `BEGIN` and end with `COMMIT`
- * so the whole migration is atomic: any failure rolls back to the
- * previous user_version. The final statement before COMMIT must bump
- * `PRAGMA user_version` to `to_version`.
+ * `script` is SQL for `minimoni db exec`. It MUST start with `BEGIN` and end with `COMMIT`, so an
+ * error before the `COMMIT` rolls the whole step back to the previous user_version. The last
+ * statement before `COMMIT` sets `PRAGMA user_version` to `to_version`.
  *
- * `verify_source` (optional, may be NULL) is invoked before any write.
- * It runs a schema fingerprint check appropriate for the source
- * version: it derives a structural fingerprint of the database (column
- * names, types and indexes) and compares it against the canonical
- * structure of that version, tolerating cosmetic differences such as
- * column order and `CREATE TABLE` whitespace. Returns 0 on match,
- * non-zero on a structural deviation (which causes minimoni-migrate to
- * refuse without writing). The function is responsible for printing the
- * failure reason to stderr. */
+ * `verify_source` (may be NULL) checks the database before any write when the run starts at this
+ * step, unless --force is given. It compares the structure of the database (tables, columns with
+ * their type and NOT NULL, indexes) with the canonical one of `from_version`, whatever the column
+ * order and the whitespace of `CREATE TABLE`. It returns 0 when they match. When they do not, or
+ * the structure cannot be read, it returns nonzero with the reason written to stderr. */
 typedef struct migration {
     int from_version;
     int to_version;

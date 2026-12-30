@@ -44,7 +44,7 @@ static void usage(const char *program)
             "\n"
             "Options:\n"
             "  --dry-run     Rehearse the migration on a throwaway copy of the\n"
-            "                database; never touch the original. Prints a\n"
+            "                database; the original's data never changes. Prints a\n"
             "                'status:' line to stdout (up-to-date, absent,\n"
             "                migration-pending, or blocked) and exits 0 when it\n"
             "                is safe to migrate or there is nothing to do, 1\n"
@@ -64,8 +64,8 @@ static void usage(const char *program)
             "  0  migrated, or nothing to do (up to date, or no database)\n"
             "  1  refused before any change: bad arguments, a failed check,\n"
             "     or a schema this build does not know\n"
-            "  2  a migration step failed and was rolled back, or the closing\n"
-            "     compaction failed after the migration was saved\n"
+            "  2  a migration step failed or is missing from this build, or\n"
+            "     the closing compaction failed after the migration was saved\n"
             "  3  the backup could not be made; nothing changed\n",
             program, program, program);
 }
@@ -95,6 +95,26 @@ static const char *resolve_minimoni_exec(const char *argv0, const char *use_path
         return colocated;
 
     return "minimoni";
+}
+
+/* `version` is the one the run reached. `failed` is the step that stopped it with `result`, or NULL
+ * when none did. */
+static void report_applied(int start_version, int version, const struct migration *failed,
+                           int result)
+{
+    if (version > start_version)
+        fprintf(stderr, "migrate: v%d -> v%d was applied\n", start_version, version);
+
+    if (!failed)
+        return;
+
+    /* An SQL error (1) rolls the step back, except an I/O error at its COMMIT, which may leave it
+     * applied. The step never starts when the database does not open (2) or minimoni does not run
+     * (-1, -2). */
+    int left_out = result == 1 || result == 2 || result == -1 || result == -2;
+
+    fprintf(stderr, "migrate: v%d -> v%d %s\n", failed->from_version, failed->to_version,
+            left_out ? "was not applied" : "may have been applied");
 }
 
 /* Run the migration chain and return the exit code --help documents. A dry run rehearses the steps
@@ -168,34 +188,36 @@ static int do_migrate(const char *minimoni_exec, const char *db_path, int do_bac
     }
 
     const char *target = db_path;
-    char        dry_path[COPY_PATH_SIZE];
+    char        copy_path[COPY_PATH_SIZE]; /* the dry run's copy or the backup */
 
     if (dry_run) {
-        snprintf(dry_path, sizeof(dry_path), "%s.dry-run", db_path);
-        fprintf(stderr, "migrate: dry-run, rehearsing on copy %s\n", dry_path);
+        snprintf(copy_path, sizeof(copy_path), "%s.dry-run", db_path);
+        fprintf(stderr, "migrate: dry-run, rehearsing on copy %s\n", copy_path);
 
         /* An interrupted dry run leaves its copy, whose space this one may need. */
-        if (migrate_remove_copy(dry_path) != 0 ||
-            migrate_snapshot(minimoni_exec, db_path, dry_path) != 0) {
+        if (migrate_remove_copy(copy_path) != 0 ||
+            migrate_snapshot(minimoni_exec, db_path, copy_path) != 0) {
             fprintf(stderr, "migrate: dry-run copy failed\n");
             printf("status: blocked\n");
 
             return 1;
         }
 
-        target = dry_path;
+        target = copy_path;
     } else if (do_backup) {
-        char backup_path[COPY_PATH_SIZE];
-        snprintf(backup_path, sizeof(backup_path), "%s.backup-pre-migrate-v%d", db_path, current);
-        fprintf(stderr, "migrate: snapshotting to %s\n", backup_path);
+        snprintf(copy_path, sizeof(copy_path), "%s.backup-pre-migrate-v%d", db_path, current);
+        fprintf(stderr, "migrate: snapshotting to %s\n", copy_path);
 
-        if (migrate_snapshot(minimoni_exec, db_path, backup_path) != 0)
+        if (migrate_snapshot(minimoni_exec, db_path, copy_path) != 0)
             return 3;
     } else {
         fprintf(stderr, "migrate: --no-backup specified, skipping snapshot\n");
     }
 
-    int exit_code = 0;
+    int                     exit_code = 0;
+    const struct migration *failed = NULL;
+    int                     result = 0;
+    int                     start_version = current;
 
     while (current < latest) {
         const struct migration *migration = migrations_find(current);
@@ -214,21 +236,14 @@ static int do_migrate(const char *minimoni_exec, const char *db_path, int do_bac
                 migration->from_version, migration->to_version);
 
         char stderr_text[STDERR_SIZE];
-        int  result =
-            migrate_exec(minimoni_exec, target, migration->script, NULL, NULL, 0, stderr_text);
+        result = migrate_exec(minimoni_exec, target, migration->script, NULL, NULL, 0, stderr_text);
 
         if (result != 0) {
             fprintf(stderr, "migrate: v%d -> v%d failed (db exec rc=%d)\n", migration->from_version,
                     migration->to_version, result);
             fputs(stderr_text, stderr);
 
-            if (!dry_run && do_backup) {
-                fprintf(
-                    stderr,
-                    "migrate: transaction was rolled back. The snapshot at %s.backup-pre-migrate-v%d is intact if you need to restore manually.\n",
-                    db_path, migration->from_version);
-            }
-
+            failed = migration;
             exit_code = 2;
             break;
         }
@@ -237,10 +252,10 @@ static int do_migrate(const char *minimoni_exec, const char *db_path, int do_bac
     }
 
     if (dry_run) {
-        migrate_remove_copy(dry_path);
+        migrate_remove_copy(copy_path);
 
         if (exit_code == 0) {
-            fprintf(stderr, "migrate: dry-run OK, no changes written to %s\n", db_path);
+            fprintf(stderr, "migrate: dry-run OK, no data changed in %s\n", db_path);
             printf("status: migration-pending\n");
 
             return 0;
@@ -252,13 +267,20 @@ static int do_migrate(const char *minimoni_exec, const char *db_path, int do_bac
         return 1;
     }
 
-    if (exit_code != 0)
+    if (exit_code != 0) {
+        report_applied(start_version, current, failed, result);
+        if (do_backup)
+            fprintf(stderr, "migrate: the database as this run found it is at %s\n", copy_path);
+
         return exit_code;
+    }
 
     /* A v0.1 database holds only raw rows: minimoni's first consolidation would delete the old ones
      * and leave the freed pages in the file. */
-    if (migrate_consolidate_and_vacuum(minimoni_exec, db_path) != 0)
+    if (migrate_consolidate_and_vacuum(minimoni_exec, db_path) != 0) {
+        report_applied(start_version, current, NULL, 0);
         return 2;
+    }
 
     fprintf(stderr, "migrate: success, database at user_version=%d\n", current);
 

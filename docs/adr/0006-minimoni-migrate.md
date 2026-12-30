@@ -116,8 +116,8 @@ semantics; see below.)
 
 `--dry-run` runs the read-only checks against the real database, then
 rehearses the migration on a throwaway copy beside the original (same
-filesystem, so disk-space conditions match). The original is never
-written and no snapshot is left behind. A machine-readable status line
+filesystem, so disk-space conditions match). The original's data never
+changes and no snapshot is left behind. A machine-readable status line
 on stdout and a binary exit code (safe to migrate / would not apply)
 let a deployment step that has both new binaries verify an upgrade
 before swapping the daemon binary, which would crash-loop on an

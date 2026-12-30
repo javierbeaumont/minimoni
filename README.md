@@ -257,9 +257,11 @@ sudo systemctl start minimoni
 In oneshot mode, stop `minimoni-collect.timer` and `minimoni-collect.service` instead, and start
 only the timer.
 
-If the migration fails, nothing is installed and the old version starts again. When only the closing
-compaction failed (exit `2`, below), the database is already migrated and the old version refuses
-it: run the block again to finish the upgrade.
+If the migration fails, nothing is installed and the block starts the old version again. If the
+output says that a step was applied, or may have been, the old version may refuse the database: run
+the block again. If that fails too, restore the old database: stop the service, delete
+`metrics.db-journal`, `metrics.db-shm` and `metrics.db-wal` if they exist, `cp` the backup named in
+the first run's output over `metrics.db`, and start the service.
 
 `minimoni-migrate` runs with `sudo` because the systemd units keep the database where only root can
 reach it. Started by a path, it uses the executable `minimoni` in the path's directory, if any;
@@ -267,7 +269,7 @@ otherwise, the one on `$PATH`. `--use PATH` gives another. The output says which
 `<db_path>` and `--use PATH` take at most 255 bytes each; a `minimoni` beside `minimoni-migrate`
 with a longer path is skipped.
 
-`--dry-run` prints `status: up-to-date | absent | migration-pending | blocked` and changes nothing.
+`--dry-run` prints `status: up-to-date | absent | migration-pending | blocked` and changes no data.
 It rehearses on a copy, `<db>.dry-run`, which replaces any earlier one and is removed at the end. A
 database that does not exist is `absent`, since minimoni creates it at the latest version. A real
 run first copies the database to `<db>.backup-pre-migrate-vN`, replacing an earlier one (opt out:
@@ -276,9 +278,9 @@ original.
 
 A real run exits `0` once migrated or when there is nothing to do (up to date, or no database); `1`
 when it refuses before changing anything (bad arguments, a failed check, a schema this build does
-not know); `2` when a migration step fails and is rolled back, or when the closing compaction fails
-after the migration was saved; and `3` when the backup cannot be made, leaving the database as it
-was.
+not know); `2` when a migration step fails or is missing from this build, or when the closing
+compaction fails after the migration was saved; and `3` when the backup cannot be made, leaving the
+database as it was.
 
 If migrate refuses with a schema-fingerprint mismatch, the database structure
 diverges from the canonical schema (e.g. a hand-added column or a different

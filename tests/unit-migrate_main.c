@@ -57,8 +57,12 @@ static int fake_access(const char *path, int mode)
 static char g_calls[512]; /* every call given a database, in order, each path without g_dir */
 static int  g_compact_result;
 static char g_dir[64];
+static char g_failing_step[8];     /* the script that ends with g_step_result and g_step_stderr */
+static int  g_missing_version;     /* the version whose step is missing; -1 for none */
 static int  g_removals_to_failure; /* which removal fails, 1 being the next; 0 for none */
 static int  g_snapshot_result;
+static int  g_step_result;
+static char g_step_stderr[16];
 static int  g_verify_result;
 static int  g_version; /* the user_version preflight reports */
 
@@ -108,13 +112,13 @@ int migrate_exec(const char *minimoni_exec, const char *db_path, const char *sql
 {
     (void)value;
     record(minimoni_exec, sql, db_path);
+    int fails = strcmp(sql, g_failing_step) == 0;
 
     if (stdout_size > 0)
         stdout_text[0] = '\0';
+    snprintf(stderr_text, STDERR_SIZE, "%s", fails ? g_step_stderr : "");
 
-    stderr_text[0] = '\0';
-
-    return 0;
+    return fails ? g_step_result : 0;
 }
 
 int migrate_preflight(const char *minimoni_exec, const char *db_path, int *out_version)
@@ -143,7 +147,7 @@ int migrate_snapshot(const char *minimoni_exec, const char *src_path, const char
 const struct migration *migrations_find(int from)
 {
     for (size_t i = 0; i < sizeof(STEPS) / sizeof(STEPS[0]); i++) {
-        if (STEPS[i].from_version == from)
+        if (STEPS[i].from_version == from && from != g_missing_version)
             return &STEPS[i];
     }
 
@@ -181,8 +185,12 @@ static void fresh(void)
 
     g_calls[0] = '\0';
     g_compact_result = 0;
+    g_failing_step[0] = '\0';
+    g_missing_version = -1;
     g_removals_to_failure = 0;
     g_snapshot_result = 0;
+    g_step_result = 0;
+    g_step_stderr[0] = '\0';
     g_verify_result = 0;
     g_version = 0;
 }
@@ -259,6 +267,14 @@ static int migrate(int dry_run, int force)
     captured();
 
     return exit_code;
+}
+
+static int ends_with(const char *text, const char *end)
+{
+    size_t text_len = strlen(text);
+    size_t end_len = strlen(end);
+
+    return text_len >= end_len && strcmp(text + text_len - end_len, end) == 0;
 }
 
 static void create_file(const char *name, mode_t mode)
@@ -654,7 +670,119 @@ static int test_dry_run_passes_when_its_copy_stays(void)
     int exit_code = migrate(1, 0);
 
     int ok = exit_code == 0 && strcmp(g_stdout_text, "status: migration-pending\n") == 0 &&
-             strstr(g_calls, "step 3 metrics.db.dry-run\nremove metrics.db.dry-run\n");
+             strstr(g_calls, "step 3 metrics.db.dry-run\nremove metrics.db.dry-run\n") &&
+             strstr(g_stderr_text, "migrate: dry-run OK, no data changed in ");
+    drop();
+
+    return ok ? 0 : 1;
+}
+
+/* When `step` ends with `result`, do_migrate from `version` exits 2 and runs nothing after it. Its
+ * stderr ends with the failure, `report` and the snapshot's path. */
+static int stops_with(int version, const char *step, int result, const char *report)
+{
+    fresh();
+    g_version = version;
+    g_step_result = result;
+    snprintf(g_failing_step, sizeof(g_failing_step), "%s", step);
+    snprintf(g_step_stderr, sizeof(g_step_stderr), "the reason\n");
+    int exit_code = migrate(0, 0);
+
+    char last_call[32];
+    char end[512];
+    snprintf(last_call, sizeof(last_call), "%s metrics.db\n", step);
+    snprintf(end, sizeof(end),
+             "failed (db exec rc=%d)\n"
+             "the reason\n"
+             "%s"
+             "migrate: the database as this run found it is at %s.backup-pre-migrate-v%d\n",
+             result, report, g_db, version);
+    int ok = exit_code == 2 && ends_with(g_calls, last_call) && ends_with(g_stderr_text, end);
+    drop();
+
+    return ok;
+}
+
+/* An SQL error, a database that does not open and a minimoni that did not run. */
+static int test_says_a_failed_step_was_not_applied(void)
+{
+    const int results[] = {1, 2, -1, -2};
+    int       ok = 1;
+
+    for (size_t i = 0; i < sizeof(results) / sizeof(results[0]); i++)
+        ok = ok && stops_with(0, "step 1", results[i], "migrate: v0 -> v1 was not applied\n");
+
+    return ok ? 0 : 1;
+}
+
+/* A minimoni killed, one whose result was lost, and an exit code db exec never returns. */
+static int test_says_a_step_may_have_been_applied(void)
+{
+    const int results[] = {-3, -4, 137};
+    int       ok = 1;
+
+    for (size_t i = 0; i < sizeof(results) / sizeof(results[0]); i++)
+        ok = ok && stops_with(0, "step 1", results[i], "migrate: v0 -> v1 may have been applied\n");
+
+    return ok ? 0 : 1;
+}
+
+static int test_says_which_steps_were_applied(void)
+{
+    int ok = stops_with(0, "step 3", 1,
+                        "migrate: v0 -> v2 was applied\nmigrate: v2 -> v3 was not applied\n") &&
+             stops_with(1, "step 2", 1, "migrate: v1 -> v2 was not applied\n") &&
+             stops_with(1, "step 3", 1,
+                        "migrate: v1 -> v2 was applied\nmigrate: v2 -> v3 was not applied\n");
+
+    return ok ? 0 : 1;
+}
+
+static int test_says_what_was_applied_before_a_missing_step(void)
+{
+    fresh();
+    g_missing_version = 1;
+    int exit_code = migrate(0, 0);
+
+    int ok =
+        exit_code == 2 && ends_with(g_calls, "step 1 metrics.db\n") &&
+        strstr(g_stderr_text,
+               "migrate: no migration registered for user_version=1; this build cannot continue\n"
+               "migrate: v0 -> v1 was applied\n"
+               "migrate: the database as this run found it is at ");
+    drop();
+
+    return ok ? 0 : 1;
+}
+
+static int test_no_backup_skips_the_snapshot(void)
+{
+    fresh();
+    g_step_result = 1;
+    snprintf(g_failing_step, sizeof(g_failing_step), "step 1");
+    capture();
+    int exit_code = do_migrate("minimoni", g_db, 0, 0, 0);
+    captured();
+
+    int ok = exit_code == 2 &&
+             strcmp(g_calls, "preflight metrics.db\nverify metrics.db\nstep 1 metrics.db\n") == 0 &&
+             ends_with(g_stderr_text, "migrate: v0 -> v1 was not applied\n");
+    drop();
+
+    return ok ? 0 : 1;
+}
+
+static int test_dry_run_is_blocked_when_a_step_fails(void)
+{
+    fresh();
+    g_step_result = 1;
+    snprintf(g_failing_step, sizeof(g_failing_step), "step 2");
+    int exit_code = migrate(1, 0);
+
+    int ok = exit_code == 1 && strcmp(g_stdout_text, "status: blocked\n") == 0 &&
+             ends_with(g_calls, "step 2 metrics.db.dry-run\nremove metrics.db.dry-run\n") &&
+             ends_with(g_stderr_text, "migrate: v1 -> v2 failed (db exec rc=1)\n"
+                                      "migrate: dry-run found the migration would fail\n");
     drop();
 
     return ok ? 0 : 1;
@@ -665,10 +793,11 @@ static int test_exits_2_when_the_closing_compaction_fails(void)
 {
     fresh();
     g_compact_result = 1;
+    g_version = 1;
     int exit_code = migrate(0, 0);
 
     int ok = exit_code == 2 && strstr(g_calls, "step 3 metrics.db\ncompact metrics.db\n") &&
-             !strstr(g_stderr_text, "migrate: success");
+             ends_with(g_stderr_text, "migrate: v1 -> v3 was applied\n");
     drop();
 
     return ok ? 0 : 1;
@@ -810,6 +939,12 @@ static const struct test ALL_TESTS[] = {
     T(runs_no_step_when_the_copy_fails),
     T(makes_no_copy_when_an_old_one_stays),
     T(dry_run_passes_when_its_copy_stays),
+    T(says_a_failed_step_was_not_applied),
+    T(says_a_step_may_have_been_applied),
+    T(says_which_steps_were_applied),
+    T(says_what_was_applied_before_a_missing_step),
+    T(no_backup_skips_the_snapshot),
+    T(dry_run_is_blocked_when_a_step_fails),
     T(exits_2_when_the_closing_compaction_fails),
     /* main */
     T(dry_run_accepts_force_or_no_backup),
