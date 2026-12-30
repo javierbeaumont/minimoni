@@ -724,8 +724,8 @@ The log reports both.
 When `command` is set, minimoni runs it through `/bin/sh -c` with its own user and privileges, on
 `firing` and on `resolved` alike, and waits up to 10 s for it to exit, which delays the next collect
 cycle. A command still running then is killed with its process group and counts as failed; what runs
-as another user, through `sudo` or `doas`, can outlive the kill. The command gets the alert only in
-these environment variables:
+as another user, through `sudo` or `doas`, can outlive the kill. What the command and the shell
+print goes to the log. The command gets the alert only in these environment variables:
 
 | Variable                   | Value                                        |
 |----------------------------|----------------------------------------------|

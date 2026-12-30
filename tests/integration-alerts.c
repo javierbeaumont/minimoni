@@ -238,18 +238,17 @@ static int test_command_running_at_the_limit_is_killed_with_its_group(void)
     char byte;
     char command[128];
     char ready[64];
-    char want[256];
     int  ends[2];
 
     snprintf(ready, sizeof(ready), "/tmp/minimoni-alerts-ready-%d", (int)getpid());
     snprintf(command, sizeof(command), "trap '' TERM; sleep 60 & : > %s; sleep 30", ready);
-    snprintf(want, sizeof(want), "alerts: command '%s' timed out after 10 s\n", command);
 
     if (pipe(ends) != 0)
         return 1;
 
     g_ready_path = ready;
-    int    ok = command_gives(command, 0, want);
+    int ok = command_gives(command, 0,
+                           "alerts: cannot send 'a' with its command; it timed out after 10 s\n");
     time_t waited = g_clock_skew;
     g_ready_path = NULL;
     g_clock_skew = 0;
@@ -271,16 +270,15 @@ static int test_command_that_cannot_be_killed_is_left_to_run(void)
 {
     char command[128];
     char ready[64];
-    char want[256];
 
     snprintf(ready, sizeof(ready), "/tmp/minimoni-alerts-ready-%d", (int)getpid());
     snprintf(command, sizeof(command), ": > %s; sleep 30", ready);
-    snprintf(want, sizeof(want),
-             "alerts: command '%s' timed out after 10 s and could not be killed\n", command);
 
     g_kill_refused = 1;
     g_ready_path = ready;
-    int ok = command_gives(command, 0, want);
+    int ok = command_gives(
+        command, 0,
+        "alerts: cannot send 'a' with its command; it timed out after 10 s and could not be killed\n");
     g_kill_refused = 0;
     g_ready_path = NULL;
     g_clock_skew = 0;
@@ -300,12 +298,16 @@ static int test_command_that_exits_0_is_sent(void) { return command_gives("true"
 
 static int test_command_that_fails_logs_its_exit_code(void)
 {
-    return command_gives("exit 3", 0, "alerts: command 'exit 3' exited 3\n") ? 0 : 1;
+    return command_gives("exit 3", 0,
+                         "alerts: cannot send 'a' with its command; it exited with code 3\n")
+               ? 0
+               : 1;
 }
 
 static int test_command_ended_by_a_signal_logs_the_signal(void)
 {
-    return command_gives("kill -KILL $$", 0, "alerts: command 'kill -KILL $$' killed by signal 9\n")
+    return command_gives("kill -KILL $$", 0,
+                         "alerts: cannot send 'a' with its command; it was killed by signal 9\n")
                ? 0
                : 1;
 }
@@ -315,7 +317,8 @@ static int test_command_that_cannot_be_waited_for_is_not_sent(void)
 {
     char want[128];
 
-    snprintf(want, sizeof(want), "alerts: command 'true' could not be waited for: %s\n",
+    snprintf(want, sizeof(want),
+             "alerts: cannot wait for the command of 'a'; the system reports '%s'\n",
              strerror(ECHILD));
 
     signal(SIGCHLD, SIG_IGN);
@@ -331,8 +334,10 @@ static int test_command_starts_with_sighup_and_sigpipe_at_default(void)
     signal(SIGHUP, SIG_IGN);
     signal(SIGPIPE, SIG_IGN);
     int ok =
-        command_gives("kill -HUP $$", 0, "alerts: command 'kill -HUP $$' killed by signal 1\n") &&
-        command_gives("kill -PIPE $$", 0, "alerts: command 'kill -PIPE $$' killed by signal 13\n");
+        command_gives("kill -HUP $$", 0,
+                      "alerts: cannot send 'a' with its command; it was killed by signal 1\n") &&
+        command_gives("kill -PIPE $$", 0,
+                      "alerts: cannot send 'a' with its command; it was killed by signal 13\n");
     signal(SIGHUP, SIG_DFL);
     signal(SIGPIPE, SIG_DFL);
 

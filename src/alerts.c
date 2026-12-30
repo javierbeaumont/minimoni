@@ -996,9 +996,10 @@ extern char **environ;
 /* How long run_command sleeps between checks on whether the command has exited. */
 static const struct timespec COMMAND_POLL = {0, 10000000};
 
-static int run_command(const alert_cfg_t *alert, const char *status, double value)
+static int run_command(const struct alert_cfg *alert, const char *status, double value)
 {
-    char threshold_text[NUMBER_SIZE], value_text[NUMBER_SIZE];
+    char threshold_text[NUMBER_SIZE];
+    char value_text[NUMBER_SIZE];
 
     write_threshold(threshold_text, alert);
     write_value(value_text, alert, value);
@@ -1015,18 +1016,19 @@ static int run_command(const alert_cfg_t *alert, const char *status, double valu
      * limit kill what the command started too. SIGHUP and SIGPIPE start at their default even where
      * minimoni ignores them: a shell cannot undo an ignore it starts with. */
     char *const       argv[] = {"sh", "-c", (char *)alert->command, NULL};
-    posix_spawnattr_t attr;
+    posix_spawnattr_t attributes;
     sigset_t          defaults;
     pid_t             pid = 0;
 
     sigemptyset(&defaults);
     sigaddset(&defaults, SIGHUP);
     sigaddset(&defaults, SIGPIPE);
-    posix_spawnattr_init(&attr);
-    posix_spawnattr_setsigdefault(&attr, &defaults);
-    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF);
-    int err = posix_spawn(&pid, "/bin/sh", NULL, &attr, argv, environ);
-    posix_spawnattr_destroy(&attr);
+    posix_spawnattr_init(&attributes);
+    posix_spawnattr_setsigdefault(&attributes, &defaults);
+    posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF);
+
+    int spawn_error = posix_spawn(&pid, "/bin/sh", NULL, &attributes, argv, environ);
+    posix_spawnattr_destroy(&attributes);
 
     unsetenv("MINIMONI_ALERT_NAME");
     unsetenv("MINIMONI_ALERT_STATUS");
@@ -1035,19 +1037,21 @@ static int run_command(const alert_cfg_t *alert, const char *status, double valu
     unsetenv("MINIMONI_ALERT_THRESHOLD");
     unsetenv("MINIMONI_ALERT_OPERATOR");
 
-    if (err != 0) {
-        fprintf(stderr, "alerts: command '%s' not run: %s\n", alert->command, strerror(err));
+    if (spawn_error != 0) {
+        fprintf(stderr,
+                "alerts: cannot run /bin/sh for the command of '%s'; the system reports '%s'\n",
+                alert->name, strerror(spawn_error));
         return 0;
     }
 
     time_t deadline = mono_seconds() + DELIVERY_SECONDS;
-    pid_t  done;
+    pid_t  waited_pid;
     int    wait_status = 0;
 
-    while ((done = waitpid(pid, &wait_status, WNOHANG)) == 0 && mono_seconds() < deadline)
+    while ((waited_pid = waitpid(pid, &wait_status, WNOHANG)) == 0 && mono_seconds() < deadline)
         nanosleep(&COMMAND_POLL, NULL);
 
-    if (done == 0) {
+    if (waited_pid == 0) {
         kill(-pid, SIGKILL);
 
         /* kill(pid, 0) fails only on a process of another user (doas), which the kill missed:
@@ -1057,27 +1061,27 @@ static int run_command(const alert_cfg_t *alert, const char *status, double valu
         if (killed)
             waitpid(pid, NULL, 0);
 
-        fprintf(stderr, "alerts: command '%s' timed out after %d s%s\n", alert->command,
-                DELIVERY_SECONDS, killed ? "" : " and could not be killed");
+        fprintf(stderr, "alerts: cannot send '%s' with its command; it timed out after %d s%s\n",
+                alert->name, DELIVERY_SECONDS, killed ? "" : " and could not be killed");
 
         return 0;
     }
 
-    if (done != pid) {
-        fprintf(stderr, "alerts: command '%s' could not be waited for: %s\n", alert->command,
-                strerror(errno));
+    if (waited_pid != pid) {
+        fprintf(stderr, "alerts: cannot wait for the command of '%s'; the system reports '%s'\n",
+                alert->name, strerror(errno));
         return 0;
     }
 
     if (WIFSIGNALED(wait_status)) {
-        fprintf(stderr, "alerts: command '%s' killed by signal %d\n", alert->command,
-                WTERMSIG(wait_status));
+        fprintf(stderr, "alerts: cannot send '%s' with its command; it was killed by signal %d\n",
+                alert->name, WTERMSIG(wait_status));
         return 0;
     }
 
     if (WEXITSTATUS(wait_status) != 0) {
-        fprintf(stderr, "alerts: command '%s' exited %d\n", alert->command,
-                WEXITSTATUS(wait_status));
+        fprintf(stderr, "alerts: cannot send '%s' with its command; it exited with code %d\n",
+                alert->name, WEXITSTATUS(wait_status));
         return 0;
     }
 

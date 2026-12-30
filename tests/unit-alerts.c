@@ -29,8 +29,10 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <errno.h>
+#include <limits.h>
 #include <spawn.h>
 #include <stdlib.h>
+#include <sys/wait.h>
 
 #include "capture.h"
 #include "runner.h"
@@ -231,29 +233,44 @@ int db_alert_resolve_others(db_t *db, const char *const names[], int count, time
 
 /* --- The spawn seam: run_command starts no process --- */
 
+/* A wait status as Linux encodes it. */
+#define DUMPED(signal_number) ((signal_number) | 0x80)
+
 /* The value and the threshold the command would have seen. */
 static char g_command_numbers[128];
 
-/* Fails as a missing /bin/sh would, once it has kept the numbers the command would see. */
+static int g_spawn_error = ENOENT;
+static int g_wait_status;
+
 static int fake_posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *actions,
-                            const posix_spawnattr_t *attr, char *const argv[], char *const envp[])
+                            const posix_spawnattr_t *attributes, char *const argv[],
+                            char *const environment[])
 {
     const char *threshold = getenv("MINIMONI_ALERT_THRESHOLD");
     const char *value = getenv("MINIMONI_ALERT_VALUE");
 
-    (void)pid;
     (void)path;
     (void)actions;
-    (void)attr;
+    (void)attributes;
     (void)argv;
-    (void)envp;
+    (void)environment;
+    *pid = INT_MAX; /* a kill finds no such process */
     snprintf(g_command_numbers, sizeof(g_command_numbers), "%s %s", value ? value : "",
              threshold ? threshold : "");
 
-    return ENOENT;
+    return g_spawn_error;
+}
+
+static pid_t fake_waitpid(pid_t pid, int *wait_status, int options)
+{
+    (void)options;
+    *wait_status = g_wait_status;
+
+    return pid;
 }
 
 #define posix_spawn fake_posix_spawn
+#define waitpid fake_waitpid
 
 #include "../src/alerts.c"
 
@@ -804,10 +821,26 @@ static int test_command_that_cannot_start_fails(void)
 {
     struct alert_cfg alert = {
         .name = "a", .metric = "load_1m", .op = ">", .threshold = 1, .command = "true"};
-    const char *want = "alerts: command 'true' not run: No such file or directory\n";
+    const char *want =
+        "alerts: cannot run /bin/sh for the command of 'a'; the system reports 'No such file or directory'\n";
 
     capture();
     int sent = run_command(&alert, "firing", 2);
+
+    return strcmp(captured(), want) == 0 && !sent ? 0 : 1;
+}
+
+static int test_command_that_dumps_core_logs_its_signal(void)
+{
+    struct alert_cfg alert = {
+        .name = "a", .metric = "load_1m", .op = ">", .threshold = 1, .command = "true"};
+    const char *want = "alerts: cannot send 'a' with its command; it was killed by signal 11\n";
+
+    g_spawn_error = 0;
+    g_wait_status = DUMPED(SIGSEGV);
+    capture();
+    int sent = run_command(&alert, "firing", 2);
+    g_spawn_error = ENOENT;
 
     return strcmp(captured(), want) == 0 && !sent ? 0 : 1;
 }
@@ -1646,6 +1679,7 @@ static const test_t ALL_TESTS[] = {
     T(value_reads_as_the_threshold_only_when_equal),
     T(command_gets_the_numbers_of_the_message),
     T(command_that_cannot_start_fails),
+    T(command_that_dumps_core_logs_its_signal),
     T(json_body_has_the_numbers_of_the_message),
     T(json_body_escapes_the_name_and_the_host),
     T(json_body_that_does_not_fit_is_refused),
