@@ -39,10 +39,9 @@
  * Returns 0 on success, 1 on error (message written to stderr). */
 int db_cmd_info(const char *db_path);
 
-/* Execute a SQL script against the database (read-write). Stable API consumed by minimoni-migrate.
- * Intentionally minimal: the only consumer ships hand-audited SQL constants and reads just the row
- * data + exit code. There is no allowlist, no sanitizer, no flags. For interactive SQL, use
- * sqlite3.
+/* Execute a SQL script against the database (read-write), only for minimoni-migrate (ADR-0006),
+ * whose SQL is hand-audited: there is no allowlist, no sanitizer, no flags. For interactive SQL,
+ * use sqlite3.
  *
  * Accepts a multi-statement script (statements separated by ;), executed in order, aborted at the
  * first error.
@@ -57,8 +56,7 @@ int db_cmd_info(const char *db_path);
  *    X'<hex>' to avoid terminal corruption from opaque bytes.
  *  - stderr: SQL errors as "db exec: error at statement <N>: <msg>".
  *
- * Opened with SQLITE_OPEN_READWRITE: the file must already exist and be writable. Loadable
- * extensions are never enabled.
+ * The file must already exist. Loadable extensions are never enabled.
  *
  * Caveat: TEXT values are emitted raw; embedded tab/newline/control bytes break TSV parsing. The
  * minimoni schema only stores ISO-8601 strings and config-provided alert names here, both

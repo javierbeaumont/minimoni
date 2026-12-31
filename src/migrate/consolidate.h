@@ -22,9 +22,8 @@
 #ifndef MIGRATE_CONSOLIDATE_H
 #define MIGRATE_CONSOLIDATE_H
 
-/* Fold the whole tier backlog to convergence and VACUUM, crossing every statement through
- * `minimoni db exec` (migrate carries no SQLite). Closing step of every migration. Returns 0 on
- * success, nonzero on failure (reason already printed to stderr). */
+/* Fold the whole tier backlog and VACUUM, through `minimoni db exec`. Returns 0 on success, nonzero
+ * on failure (reason printed to stderr). */
 int migrate_consolidate_and_vacuum(const char *minimoni_exec, const char *db_path);
 
 #endif /* MIGRATE_CONSOLIDATE_H */

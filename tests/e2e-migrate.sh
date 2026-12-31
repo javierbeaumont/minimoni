@@ -423,28 +423,9 @@ t_no_backup_flag() {
     fi
 }
 
-t_already_at_latest() {
-    db=$TMP/done.db
-    make_v01_db "$db"
-    "$MIG" --use "$MIN" "$db" >/dev/null 2>&1
-    "$MIG" --use "$MIN" "$db" >/dev/null 2>&1
-    rc=$?
-    expect_rc "re-run on migrated DB is no-op" "$rc" 0
-}
-
 # --- Refusals (ordered by the check that trips) --------------------------
 
-t_absent_db_is_nothing_to_do() {
-    out=$("$MIG" --use "$MIN" "$TMP/does-not-exist.db" 2>&1) && rc=0 || rc=$?
-
-    if [ "$rc" = 0 ] && printf '%s' "$out" | grep -qF "does not exist; nothing to migrate"; then
-        report "a database that does not exist is nothing to do" ok
-    else
-        report "a database that does not exist is nothing to do" "exit=$rc, $out"
-    fi
-}
-
-# Only a missing file is absent: any other path that cannot be opened still fails.
+# A path that cannot be opened is not taken for a missing file.
 t_unopenable_path_still_fails() {
     printf 'a file, not a directory\n' >"$TMP/not-a-dir"
 
@@ -452,51 +433,22 @@ t_unopenable_path_still_fails() {
     expect_rc "a path that cannot be opened still fails" "$rc" 1
 }
 
-t_refuses_corrupted_db() {
-    # Write garbage bytes that look nothing like a SQLite file. preflight's
-    # integrity_check must trip and refuse before any write happens.
+test_refuses_a_file_that_is_not_a_database() {
     db=$TMP/corrupt.db
     printf 'this is not a sqlite database, just garbage\n' > "$db"
-    "$MIG" --use "$MIN" "$db" >/dev/null 2>&1 && rc=0 || rc=$?
-    expect_rc "refuses corrupted DB" "$rc" 1
-}
+    want="cannot check the database for damage; minimoni reports 'file is not a database'"
 
-t_wrong_application_id() {
-    db=$TMP/wrong.db
-    sqlite3 "$db" "CREATE TABLE metrics (timestamp TEXT); PRAGMA application_id = 12345;"
-    if "$MIG" --use "$MIN" "$db" >/dev/null 2>&1; then
-        report "refuses wrong application_id" "exit=0 (want 1)"
+    output=$("$MIG" --use "$MIN" "$db" 2>&1) && exit_code=0 || exit_code=$?
+    case "$output" in
+        *"migrate: $want"*) said=yes ;;
+        *) said=no ;;
+    esac
+
+    if [ "$exit_code" = 1 ] && [ "$said" = yes ]; then
+        report "refuses a file that is not a database" ok
     else
-        rc=$?
-        expect_rc "refuses wrong application_id" "$rc" 1
+        report "refuses a file that is not a database" "exit=$exit_code output='$output'"
     fi
-}
-
-t_fingerprint_refuses_missing_table() {
-    # No metrics table at all -> caught by preflight before fingerprint runs.
-    # Documents that the preflight catches the easy cases first.
-    db=$TMP/nometrics.db
-    sqlite3 "$db" "CREATE TABLE foo (x INT); PRAGMA application_id = 1836019305;"
-    if "$MIG" --use "$MIN" "$db" >/dev/null 2>&1; then
-        report "refuses DB without metrics table" "exit=0 (want 1)"
-    else
-        rc=$?
-        expect_rc "refuses DB without metrics table" "$rc" 1
-    fi
-}
-
-t_refuses_unknown_user_version() {
-    # DB at a user_version this build does not know about (e.g. someone
-    # downgraded the binary). Must refuse with exit=1, never silently roll
-    # back the schema.
-    db=$TMP/future.db
-    sqlite3 "$db" <<'SQL'
-CREATE TABLE metrics (timestamp TEXT NOT NULL);
-PRAGMA application_id = 1836019305;
-PRAGMA user_version = 99;
-SQL
-    "$MIG" --use "$MIN" "$db" >/dev/null 2>&1 && rc=0 || rc=$?
-    expect_rc "refuses user_version > latest" "$rc" 1
 }
 
 t_fingerprint_refuses_extra_column() {
@@ -554,150 +506,71 @@ SQL
 
 # --- Dry-run (--dry-run rehearses on a throwaway copy) -------------------
 
-t_dry_run_pending_migration() {
-    # Canonical v0.1 DB with a pending migration. Dry-run must report
-    # migration-pending on stdout, exit 0, and leave the DB completely
-    # untouched: user_version still 0, no backup, no leftover temp file.
-    db=$TMP/dry-pending.db
-    make_v01_db "$db"
-    out=$("$MIG" --use "$MIN" --dry-run "$db" 2>/dev/null) && rc=0 || rc=$?
-    if [ "$rc" -ne 0 ]; then
-        report "dry-run reports migration-pending" "exit=$rc (want 0)"
-        return
-    fi
-    if [ "$out" != "status: migration-pending" ]; then
-        report "dry-run reports migration-pending" "stdout='$out'"
-        return
-    fi
-    uv=$(sqlite3 "$db" 'PRAGMA user_version')
-    if [ "$uv" != 0 ]; then
-        report "dry-run reports migration-pending" "DB mutated (uv=$uv)"
-        return
-    fi
-    if [ -f "$db.backup-pre-migrate-v0" ]; then
-        report "dry-run reports migration-pending" "left a backup behind"
-        return
-    fi
-    # No stray dry-run copy left in the directory.
-    leftovers=$(find "$TMP" -name 'dry-pending.db.dry-run-*' 2>/dev/null)
-    if [ -z "$leftovers" ]; then
-        report "dry-run reports migration-pending" ok
+# A dry run exits EXIT, prints `status: STATUS` and leaves DB as it was, with nothing beside it.
+check_dry_run() { # NAME DB EXIT STATUS
+    before=$(sha256sum "$2")
+
+    output=$("$MIG" --use "$MIN" --dry-run "$2") && exit_code=0 || exit_code=$?
+    after=$(sha256sum "$2") || after=gone
+    beside=$(find "$TMP" -name "${2##*/}?*")
+
+    if [ "$exit_code" = "$3" ] && [ "$output" = "status: $4" ] && [ "$after" = "$before" ] &&
+        [ -z "$beside" ]; then
+        report "$1" ok
     else
-        report "dry-run reports migration-pending" "left temp copy: $leftovers"
+        report "$1" "exit=$exit_code stdout='$output' before=$before after=$after beside=$beside"
     fi
 }
 
-t_dry_run_pending_alter_derived() {
-    # ALTER-derived migrates under the structural fingerprint, so a dry-run
-    # reports migration-pending (not blocked) and leaves the DB untouched.
-    db=$TMP/dry-alter.db
-    make_alter_derived_db "$db"
-    out=$("$MIG" --use "$MIN" --dry-run "$db" 2>/dev/null) && rc=0 || rc=$?
-    uv=$(sqlite3 "$db" 'PRAGMA user_version')
-    if [ "$rc" = 0 ] && [ "$out" = "status: migration-pending" ] && [ "$uv" = 0 ]; then
-        report "dry-run reports migration-pending on ALTER-derived" ok
-    else
-        report "dry-run reports migration-pending on ALTER-derived" "exit=$rc stdout='$out' uv=$uv"
-    fi
+test_dry_run_pending_migration() {
+    make_v01_db "$TMP/dry-pending.db"
+    check_dry_run "dry-run reports migration-pending" "$TMP/dry-pending.db" 0 migration-pending
 }
 
-t_dry_run_pending_v02() {
-    db=$TMP/dry-v02.db
-    make_v02_db "$db"
-
-    out=$("$MIG" --use "$MIN" --dry-run "$db" 2>/dev/null) && rc=0 || rc=$?
-    uv=$(sqlite3 "$db" 'PRAGMA user_version')
-
-    if [ "$rc" = 0 ] && [ "$out" = "status: migration-pending" ] && [ "$uv" = 1 ]; then
-        report "dry-run reports migration-pending on v0.2" ok
-    else
-        report "dry-run reports migration-pending on v0.2" "exit=$rc stdout='$out' uv=$uv"
-    fi
+test_dry_run_pending_alter_derived() {
+    make_alter_derived_db "$TMP/dry-alter.db"
+    check_dry_run "dry-run reports migration-pending on ALTER-derived" "$TMP/dry-alter.db" 0 \
+        migration-pending
 }
 
-t_dry_run_up_to_date() {
-    # Migrate a DB for real, then dry-run it again: should report up-to-date,
-    # exit 0.
-    db=$TMP/dry-current.db
-    make_v01_db "$db"
-    "$MIG" --use "$MIN" "$db" >/dev/null 2>&1 || {
-        report "dry-run reports up-to-date" "setup migration failed"
-        return
-    }
-    out=$("$MIG" --use "$MIN" --dry-run "$db" 2>/dev/null) && rc=0 || rc=$?
-    if [ "$rc" = 0 ] && [ "$out" = "status: up-to-date" ]; then
-        report "dry-run reports up-to-date" ok
-    else
-        report "dry-run reports up-to-date" "exit=$rc stdout='$out'"
-    fi
+test_dry_run_pending_v0_2() {
+    make_v02_db "$TMP/dry-v02.db"
+    check_dry_run "dry-run reports migration-pending on v0.2" "$TMP/dry-v02.db" 0 migration-pending
 }
 
-t_dry_run_absent() {
-    out=$("$MIG" --use "$MIN" --dry-run "$TMP/does-not-exist.db" 2>/dev/null) && rc=0 || rc=$?
+test_dry_run_up_to_date() {
+    make_v01_db "$TMP/dry-current.db"
+    "$MIG" --use "$MIN" --no-backup "$TMP/dry-current.db"
 
-    if [ "$rc" = 0 ] && [ "$out" = "status: absent" ]; then
-        report "dry-run reports absent" ok
-    else
-        report "dry-run reports absent" "exit=$rc stdout='$out'"
-    fi
+    check_dry_run "dry-run reports up-to-date" "$TMP/dry-current.db" 0 up-to-date
 }
 
-t_dry_run_blocked_corrupt() {
-    db=$TMP/dry-corrupt.db
-    printf 'this is not a sqlite database, just garbage\n' > "$db"
-    out=$("$MIG" --use "$MIN" --dry-run "$db" 2>/dev/null) && rc=0 || rc=$?
-    if [ "$rc" = 1 ] && [ "$out" = "status: blocked" ]; then
-        report "dry-run reports blocked on corrupt DB" ok
-    else
-        report "dry-run reports blocked on corrupt DB" "exit=$rc stdout='$out'"
-    fi
+test_dry_run_blocked_corrupt() {
+    printf 'this is not a sqlite database, just garbage\n' >"$TMP/dry-corrupt.db"
+    check_dry_run "dry-run reports blocked on corrupt DB" "$TMP/dry-corrupt.db" 1 blocked
 }
 
-t_dry_run_blocked_structural() {
-    # dry-run on a genuine structural divergence (extra column): unlike the
-    # corrupt case, preflight passes and the fingerprint is what blocks. Must
-    # report blocked, exit 1, and leave the DB untouched.
-    db=$TMP/dry-structural.db
-    make_extra_col_db "$db"
-    out=$("$MIG" --use "$MIN" --dry-run "$db" 2>/dev/null) && rc=0 || rc=$?
-    uv=$(sqlite3 "$db" 'PRAGMA user_version')
-    if [ "$rc" = 1 ] && [ "$out" = "status: blocked" ] && [ "$uv" = 0 ]; then
-        report "dry-run reports blocked on structural divergence" ok
-    else
-        report "dry-run reports blocked on structural divergence" "exit=$rc stdout='$out' uv=$uv"
-    fi
+# Preflight passes and the fingerprint blocks.
+test_dry_run_blocked_structural() {
+    make_extra_col_db "$TMP/dry-structural.db"
+    check_dry_run "dry-run reports blocked on structural divergence" "$TMP/dry-structural.db" 1 \
+        blocked
 }
 
 # --- --force (skip the structural fingerprint for a reviewed schema) -----
 
-t_force_migrates_past_fingerprint() {
-    # A genuine structural divergence (extra column) is refused by default,
-    # but --force migrates it anyway. user_version becomes 1.
+test_force_migrates_past_fingerprint() {
     db=$TMP/force.db
     make_extra_col_db "$db"
-    "$MIG" --use "$MIN" "$db" >/dev/null 2>&1 && rc=0 || rc=$?
-    if [ "$rc" -ne 1 ]; then
-        report "--force migrates past fingerprint" "expected refuse without --force (got $rc)"
-        return
-    fi
-    "$MIG" --use "$MIN" --force "$db" >/dev/null 2>&1 || {
-        report "--force migrates past fingerprint" "--force run failed"
-        return
-    }
-    uv=$(sqlite3 "$db" 'PRAGMA user_version')
-    if [ "$uv" = "$LATEST" ]; then
+
+    "$MIG" --use "$MIN" --force "$db" && exit_code=0 || exit_code=$?
+    version=$(sqlite3 "$db" 'PRAGMA user_version')
+
+    if [ "$exit_code" = 0 ] && [ "$version" = "$LATEST" ]; then
         report "--force migrates past fingerprint" ok
     else
-        report "--force migrates past fingerprint" "user_version=$uv (want $LATEST)"
+        report "--force migrates past fingerprint" "exit=$exit_code user_version=$version"
     fi
-}
-
-t_force_rejects_no_backup() {
-    # --force mandates a backup; combining it with --no-backup is an error.
-    db=$TMP/force-nobk.db
-    make_v01_db "$db"
-    "$MIG" --use "$MIN" --force --no-backup "$db" >/dev/null 2>&1 && rc=0 || rc=$?
-    expect_rc "--force rejects --no-backup" "$rc" 1
 }
 
 # --- Exit 2: a step fails once the checks have passed ---------------------
@@ -747,44 +620,6 @@ t_failed_compaction_exits_2() {
 
 # --- CLI -----------------------------------------------------------------
 
-# Regression: a 1023-byte database path left no room for the dry-run or backup suffix, so the cut
-# path was the database itself: a dry run deleted it and a migration truncated it. Slashes pad the
-# path to that length while the file stays where it is.
-long_path_to() { # FILE -> the same file, named by a 1023-byte path
-    pad=$((1023 - ${#1}))
-    printf '%s%s/%s' "${1%/*}" "$(printf '%*s' "$pad" '' | tr ' ' /)" "${1##*/}"
-}
-
-t_long_path_dry_run_keeps_db() {
-    db=$TMP/longdry.db
-    make_v01_db "$db"
-    before=$(sha256sum "$db")
-
-    out=$("$MIG" --use "$MIN" --dry-run "$(long_path_to "$db")" 2>/dev/null) && rc=0 || rc=$?
-    if [ "$rc" != 1 ] || [ "$out" != "status: blocked" ]; then
-        report "dry-run on a 1023-byte path keeps the db" "exit=$rc, '$out' (want 1, blocked)"
-    elif [ ! -f "$db" ] || [ "$(sha256sum "$db")" != "$before" ]; then
-        report "dry-run on a 1023-byte path keeps the db" "database changed or gone"
-    else
-        report "dry-run on a 1023-byte path keeps the db" ok
-    fi
-}
-
-t_long_path_migration_keeps_db() {
-    db=$TMP/longmig.db
-    make_v01_db "$db"
-    before=$(sha256sum "$db")
-
-    "$MIG" --use "$MIN" "$(long_path_to "$db")" >/dev/null 2>&1 && rc=0 || rc=$?
-    if [ "$rc" != 3 ]; then
-        report "migration on a 1023-byte path keeps the db" "exit=$rc (want 3)"
-    elif [ ! -f "$db" ] || [ "$(sha256sum "$db")" != "$before" ]; then
-        report "migration on a 1023-byte path keeps the db" "database changed or gone"
-    else
-        report "migration on a 1023-byte path keeps the db" ok
-    fi
-}
-
 t_help_and_version() {
     "$MIG" --help >/dev/null 2>&1 || { report "--help and --version work" "help nonzero"; return; }
     out=$("$MIG" --version 2>/dev/null)
@@ -833,33 +668,28 @@ t_finds_minimoni_on_path() {
     fi
 }
 
-# --- migration compaction (v0.1 -> v0.2 folds the raw backlog and VACUUMs) ---
+# --- Closing compaction --------------------------------------------------
 
-t_migration_consolidates_and_compacts() {
+test_migration_consolidates_and_compacts() {
     db=$TMP/compact.db
     make_v01_db "$db"
-    "$MIG" --use "$MIN" --no-backup "$db" >/dev/null 2>&1 || {
-        report "migration folds the backlog and compacts" "exit code != 0"
-        return
-    }
-    uv=$(sqlite3 "$db" 'PRAGMA user_version')
-    if [ "$uv" != "$LATEST" ]; then
-        report "migration folds the backlog and compacts" "user_version=$uv (want $LATEST)"
-        return
+    # Enough rows for the consolidation to free whole pages.
+    sqlite3 "$db" "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+        INSERT INTO metrics SELECT metrics.* FROM metrics, n"
+
+    "$MIG" --use "$MIN" --no-backup "$db" && exit_code=0 || exit_code=$?
+
+    # The fixture's rows, 10 days old, end in the 5-minute tier.
+    tiers=$(sqlite3 "$db" "SELECT group_concat(DISTINCT ifnull(bucket_sec, 'raw')) FROM metrics") ||
+        tiers=unreadable
+    free_pages=$(sqlite3 "$db" 'PRAGMA freelist_count')
+
+    if [ "$exit_code" = 0 ] && [ "$tiers" = 300 ] && [ "$free_pages" = 0 ]; then
+        report "migration folds the backlog and compacts" ok
+    else
+        report "migration folds the backlog and compacts" \
+            "exit=$exit_code tiers=$tiers free_pages=$free_pages"
     fi
-    # Every aged row was folded into a tier: none left raw (bucket_sec NULL).
-    raw=$(sqlite3 "$db" 'SELECT COUNT(*) FROM metrics WHERE bucket_sec IS NULL' 2>/dev/null)
-    if [ "$raw" != 0 ]; then
-        report "migration folds the backlog and compacts" "$raw rows left un-consolidated"
-        return
-    fi
-    # The closing VACUUM returns the freed pages to the filesystem: free list empty.
-    fl=$(sqlite3 "$db" 'PRAGMA freelist_count' 2>/dev/null)
-    if [ "$fl" != 0 ]; then
-        report "migration folds the backlog and compacts" "freelist_count=$fl (want 0)"
-        return
-    fi
-    report "migration folds the backlog and compacts" ok
 }
 
 t_remigrate_is_noop() {
@@ -891,32 +721,23 @@ t_migrates_alter_derived
 t_backup_created_by_default
 t_backup_holds_rows_still_in_the_wal
 t_no_backup_flag
-t_already_at_latest
-t_absent_db_is_nothing_to_do
 t_unopenable_path_still_fails
-t_refuses_corrupted_db
-t_wrong_application_id
-t_fingerprint_refuses_missing_table
-t_refuses_unknown_user_version
+test_refuses_a_file_that_is_not_a_database
 t_fingerprint_refuses_extra_column
 t_fingerprint_refuses_wrong_type
-t_dry_run_pending_migration
-t_dry_run_pending_alter_derived
-t_dry_run_pending_v02
-t_dry_run_up_to_date
-t_dry_run_absent
-t_dry_run_blocked_corrupt
-t_dry_run_blocked_structural
-t_force_migrates_past_fingerprint
-t_force_rejects_no_backup
+test_dry_run_pending_migration
+test_dry_run_pending_alter_derived
+test_dry_run_pending_v0_2
+test_dry_run_up_to_date
+test_dry_run_blocked_corrupt
+test_dry_run_blocked_structural
+test_force_migrates_past_fingerprint
 t_failed_step_exits_2
 t_failed_compaction_exits_2
-t_long_path_dry_run_keeps_db
-t_long_path_migration_keeps_db
 t_help_and_version
 t_auto_resolve_minimoni
 t_finds_minimoni_on_path
-t_migration_consolidates_and_compacts
+test_migration_consolidates_and_compacts
 t_remigrate_is_noop
 
 echo

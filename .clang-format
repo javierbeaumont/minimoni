@@ -5,6 +5,7 @@ AlignConsecutiveDeclarations:
   Enabled: true
   PadOperators: false
 BreakBeforeBraces: Linux
+BreakStringLiterals: false
 ColumnLimit: 100
 IndentWidth: 4
 SpaceBeforeParens: ControlStatements

@@ -24,21 +24,11 @@
 
 /* Read-only checks that gate every migration:
  *   - PRAGMA integrity_check returns "ok"
- *   - PRAGMA application_id is the moni magic 0x6D6F6E69 (1836019305
- *     decimal). minimoni stamps it on every database since v0.1, so any
- *     other value (including 0) means the file belongs to a different
- *     application.
- *   - PRAGMA user_version is read and returned via *out_version. The
- *     caller decides whether the value is a valid migration source.
- *   - The `metrics` table exists with its baseline columns (`timestamp`,
- *     at least one of the metric columns). Catches "this is a SQLite
- *     file but not a minimoni metrics DB" earlier than the migration
- *     SQL would.
+ *   - PRAGMA application_id is the moni magic 0x6D6F6E69 (1836019305)
+ *   - The `metrics` table exists with a `timestamp` column
  *
- * On any failure, a human-readable explanation is printed to stderr.
- *
- * Returns 0 on pass (and writes user_version to *out_version), non-zero
- * on any failure (out_version is left untouched). */
+ * Returns 0 and writes user_version to *out_version for the caller to judge, or non-zero, with the
+ * reason printed to stderr and *out_version left untouched. */
 int migrate_preflight(const char *minimoni_exec, const char *db_path, int *out_version);
 
 #endif /* MINIMONI_MIGRATE_PREFLIGHT_H */
