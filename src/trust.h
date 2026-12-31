@@ -27,7 +27,7 @@
 #include "bearssl.h"
 
 /* Trust anchors for the https webhook; trust_free releases them. */
-typedef struct {
+typedef struct trust {
     br_x509_trust_anchor *anchors;
     size_t                count;
 } trust_t;

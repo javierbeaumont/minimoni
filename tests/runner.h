@@ -19,27 +19,20 @@
  * along with minimoni. If not, see <https://www.gnu.org/licenses/>.
  */
 
-/*
- * Shared test harness for the tests/unit-*.c suites.
- *
- * Each suite is its own standalone binary (tests/unit-config.c,
- * tests/unit-db.c, ...). They all use the same trivial runner via this
- * header: define your test functions returning 0 on pass / 1 on fail,
- * list them in an ALL_TESTS array using the T() macro, and call
- * run_tests() from main.
- *
- * Helpers specific to a single suite (temp DBs, ...)
- * live in the suite's own .c. Only the runner harness - common to
- * every suite - is here.
- */
+/* The runner the C test suites share. Each suite is a program of its own: its tests return 0 on
+ * pass and 1 on failure, and T() lists them in ALL_TESTS. A helper that only one suite needs lives
+ * in that suite. */
 
 #ifndef MINIMONI_TEST_RUNNER_H
 #define MINIMONI_TEST_RUNNER_H
 
+#include <errno.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
-typedef struct {
+typedef struct test {
     const char *name;
     int (*fn)(void);
 } test_t;
@@ -47,14 +40,19 @@ typedef struct {
 /* Build a test_t entry whose function is `test_<n>`. */
 #define T(n) {#n, test_##n}
 
-/* Walk `tests`, run each, print pass/fail. Returns 0 if all passed, 1 if
- * any failed. Use from main() like:
+/* Prints why `what` failed, from errno, and ends the suite. */
+static inline void fail(const char *what)
+{
+    printf("%s: %s\n", what, strerror(errno));
+    exit(1);
+}
+
+/* Runs each test and prints whether it passed. Returns 0 if all did, 1 if any failed. From main():
  *
  *   int main(void) {
  *       freopen("/dev/null", "w", stderr);   // optional
  *       return run_tests(ALL_TESTS, sizeof(ALL_TESTS) / sizeof(ALL_TESTS[0]));
- *   }
- */
+ *   } */
 static inline int run_tests(const test_t *tests, size_t n)
 {
     int failed = 0;

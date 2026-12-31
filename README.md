@@ -217,10 +217,10 @@ the database of the systemd service, under `/var/lib/minimoni`, run it with `sud
 ## Upgrading
 
 minimoni versions the database schema (`PRAGMA user_version`). When you move to a release that
-changes it (v0.1 to v0.2 added tiered consolidation, v0.2 to v0.3 adds the swap metrics), the daemon
-refuses to start against the old database rather than corrupt it. Migrate it first with
-`minimoni-migrate`, published alongside `minimoni` on the [releases page][rel] (one build per
-architecture). Download the one matching your system:
+changes it (v0.2 added tiered consolidation, v0.3 the swap metrics), the daemon refuses to start
+against the old database rather than corrupt it. Migrate it first with `minimoni-migrate`, published
+alongside `minimoni` on the [releases page][rel] (one build per architecture). It runs `minimoni`,
+so both must come from the same release. Download the two matching your system to a new directory:
 
 ```sh
 ARCH=$(uname -m)
@@ -232,33 +232,55 @@ case $ARCH in
 esac
 
 BASE=https://github.com/javierbeaumont/minimoni/releases/latest/download
-curl -fsSL $BASE/minimoni-migrate-linux-$ARCH -o /usr/local/bin/minimoni-migrate
-chmod +x /usr/local/bin/minimoni-migrate
+cd "$(mktemp -d)"
+curl -fsSL $BASE/minimoni-linux-$ARCH -o minimoni &&
+  curl -fsSL $BASE/minimoni-migrate-linux-$ARCH -o minimoni-migrate &&
+  chmod +x minimoni minimoni-migrate
 ```
 
-Then stop the service, migrate, and start it again:
+Rehearse the migration there, with the service still running:
+
+```sh
+sudo ./minimoni-migrate --dry-run /var/lib/minimoni/metrics.db
+```
+
+Once it prints `status: migration-pending` or `status: up-to-date`, migrate the database and install
+both binaries with the service stopped:
 
 ```sh
 sudo systemctl stop minimoni
-sudo minimoni-migrate --dry-run /var/lib/minimoni/metrics.db   # rehearse, no changes
-sudo minimoni-migrate /var/lib/minimoni/metrics.db             # migrate (auto-backup)
+sudo ./minimoni-migrate /var/lib/minimoni/metrics.db &&
+  sudo install -m 755 minimoni minimoni-migrate /usr/local/bin/
 sudo systemctl start minimoni
 ```
 
-`minimoni-migrate` runs with `sudo` there because the systemd units keep the database where only
-root can reach it.
+In oneshot mode, stop `minimoni-collect.timer` and `minimoni-collect.service` instead, and start
+only the timer.
 
-`--dry-run` prints `status: up-to-date | absent | migration-pending | blocked` and changes nothing,
-so a deploy can verify the upgrade will apply before swapping the binary. A database that does not
-exist is `absent`, since minimoni creates it at the latest version. A real run first copies the
-database to `<db>.backup-pre-migrate-vN`, replacing an earlier copy (opt out: `--no-backup`). The
-copy holds the same data in a compacted file, so it can be smaller than the original.
+If the migration fails, nothing is installed and the block starts the old version again. If the
+output says that a step was applied, or may have been, the old version may refuse the database: run
+the block again. If that fails too, restore the old database: stop the service, delete
+`metrics.db-journal`, `metrics.db-shm` and `metrics.db-wal` if they exist, `cp` the backup named in
+the first run's output over `metrics.db`, and start the service.
+
+`minimoni-migrate` runs with `sudo` because the systemd units keep the database where only root can
+reach it. Started by a path, it uses the executable `minimoni` in the path's directory, if any;
+otherwise, the one on `$PATH`. `--use PATH` gives another. The output says which one runs.
+`<db_path>` and `--use PATH` take at most 255 bytes each; a `minimoni` beside `minimoni-migrate`
+with a longer path is skipped.
+
+`--dry-run` prints `status: up-to-date | absent | migration-pending | blocked` and changes no data.
+It rehearses on a copy, `<db>.dry-run`, which replaces any earlier one and is removed at the end. A
+database that does not exist is `absent`, since minimoni creates it at the latest version. A real
+run first copies the database to `<db>.backup-pre-migrate-vN`, replacing an earlier one (opt out:
+`--no-backup`). The backup holds the same data in a compacted file, so it can be smaller than the
+original.
 
 A real run exits `0` once migrated or when there is nothing to do (up to date, or no database); `1`
 when it refuses before changing anything (bad arguments, a failed check, a schema this build does
-not know); `2` when a migration step fails and is rolled back, or when the closing compaction fails
-after the migration was saved; and `3` when the backup cannot be made, leaving the database as it
-was.
+not know); `2` when a migration step fails or is missing from this build, or when the closing
+compaction fails after the migration was saved; and `3` when the backup cannot be made, leaving the
+database as it was.
 
 If migrate refuses with a schema-fingerprint mismatch, the database structure
 diverges from the canonical schema (e.g. a hand-added column or a different
@@ -328,9 +350,7 @@ sudo systemctl enable --now minimoni-collect.timer
 The timer fires every minute (`OnCalendar=*:0/1`) and runs the oneshot service. Adjust the
 cadence by editing the `.timer` file.
 
-When upgrading to a release that changes the database schema, stop the service and run
-`minimoni-migrate` before starting it again; the daemon refuses to start against an
-unmigrated database. See [Upgrading](#upgrading).
+To upgrade to a release that changes the database schema, see [Upgrading](#upgrading).
 
 ## Configuration
 
@@ -704,8 +724,8 @@ The log reports both.
 When `command` is set, minimoni runs it through `/bin/sh -c` with its own user and privileges, on
 `firing` and on `resolved` alike, and waits up to 10 s for it to exit, which delays the next collect
 cycle. A command still running then is killed with its process group and counts as failed; what runs
-as another user, through `sudo` or `doas`, can outlive the kill. The command gets the alert only in
-these environment variables:
+as another user, through `sudo` or `doas`, can outlive the kill. What the command and the shell
+print goes to the log. The command gets the alert only in these environment variables:
 
 | Variable                   | Value                                        |
 |----------------------------|----------------------------------------------|

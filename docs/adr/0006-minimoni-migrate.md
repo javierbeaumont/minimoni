@@ -59,16 +59,16 @@ final step of each migration.
 - minimoni-migrate stays tiny: it links no sqlite, only the migration
   matrix and the `db exec` glue.
 - Migration SQL reviewable as C string constants in PR diffs.
-- minimoni-migrate can be cut as its own GitHub release if a user
-  needs to migrate a corrupt or stalled DB without upgrading the
-  daemon.
+- minimoni-migrate can be released without a new daemon.
+- The migration of a new release can be rehearsed before installing
+  it: the two binaries run from any directory.
 - The two binaries couple through one narrow contract, internal to
   the pair rather than a command offered to operators.
 
 **Negative**
 
-- `minimoni db exec` must exist and remain stable across versions.
-  Breaking changes to its CLI require a coordinated bump.
+- A change to the CLI of `minimoni db exec` ties the two binaries to
+  the same release.
 - fork+exec per `minimoni db exec` call adds a small overhead,
   negligible for a one-shot offline migration.
 - Two binaries to ship per release. Same pipeline, minor cost.
@@ -83,7 +83,7 @@ final step of each migration.
 `minimoni-migrate` runs four layers on every migration:
 
 1. **Preflight + version routing** (read-only). Confirms the file is a
-   minimoni database (application_id, integrity, the expected tables)
+   minimoni database (application_id, integrity, its `metrics` table)
    and routes on `user_version`: nothing to do if already current,
    refuse if it comes from a newer build or if no migration starts from
    it. The exact probes live in `preflight.c`.
@@ -108,20 +108,19 @@ final step of each migration.
 1x disk cost is unacceptable; it cannot be combined with `--force`, so
 forcing past the fingerprint always keeps the safety net.
 
-In a normal run, `minimoni-migrate` exits 0 only if the final
-`PRAGMA user_version` bump succeeded. (Dry-run has its own exit
-semantics; see below.)
+After its steps, a normal run consolidates the old rows and compacts the
+database. It exits 0 only if all of this succeeded, or if there is
+nothing to migrate. (Dry-run has its own exit semantics; see below.)
 
 ### Dry-run: rehearse before touching production
 
 `--dry-run` runs the read-only checks against the real database, then
-rehearses the migration on a throwaway copy beside the original (same
-filesystem, so disk-space conditions match). The original is never
-written and no snapshot is left behind. A machine-readable status line
-on stdout and a binary exit code (safe to migrate / would not apply)
-let a deployment step verify an upgrade *before* swapping the daemon
-binary, instead of discovering an incompatibility from a crash-looping
-daemon after the swap.
+rehearses only the migration steps on a throwaway copy beside the
+original. The original's data never changes and no snapshot is left
+behind. A machine-readable status line on stdout and a binary exit code
+(safe to migrate / would not apply) let a deployment step that has both
+new binaries verify an upgrade before swapping the daemon binary, which
+would crash-loop on an incompatible database.
 
 ### Schema-mismatch recovery
 
