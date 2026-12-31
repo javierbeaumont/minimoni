@@ -19,15 +19,14 @@
  * along with minimoni. If not, see <https://www.gnu.org/licenses/>.
  */
 
-/* Unit tests for the parts of minimoni-migrate that run without the real `minimoni db exec`, which
- * the seam below replaces: migrations.c, the in-binary migration registry, and snapshot.c's file
- * handling around the copy.
+/* Unit tests for minimoni-migrate with migrate_exec() faked: consolidate.c, migrations.c,
+ * preflight.c's checks and snapshot.c's file handling around the copy.
  *
- * Standalone (no framework). #includes the migrate .c modules directly so the static helpers are
- * reachable. */
+ * #includes them to reach migrations.c's static data. */
 
 #define _XOPEN_SOURCE 700
 
+#include <errno.h>
 #include <ftw.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,46 +34,86 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "runner.h"
+
+#include "../src/migrate/consolidate.c"
 #include "../src/migrate/migrations.c"
+#include "../src/migrate/preflight.c"
 #include "../src/migrate/snapshot.c"
 
 /* --- The migrate_exec seam --- */
 
-/* The fake `minimoni db exec` records its last call, prints g_exec_out and returns g_exec_rc; on
- * success it writes COPY into the file its value names, as VACUUM INTO would. */
+struct answer {
+    const char *query;
+    const char *output;
+    int         result;
+};
+
+/* The fake migrate_exec counts its calls and records the last. It gives back the output and result
+ * g_answers has for the query, else g_exec_stdout and g_exec_result. On success it writes COPY into
+ * the file `value` names, as VACUUM INTO would; on failure it reports only "cannot" and the
+ * action. */
 #define COPY "a copy\n"
 
-static int         g_exec_rc;
-static const char *g_exec_out;
+static const struct answer *g_answers; /* NULL, or ends at an entry with no query */
+
+static int         g_exec_calls;
+static int         g_exec_journal; /* leave a journal beside the copy, as a killed minimoni does */
+static int         g_exec_result;
+static const char *g_exec_stdout;
 static char        g_exec_sql[64];
-static char        g_exec_value[1200];
+static char        g_exec_value[COPY_PATH_SIZE];
 static int         g_exec_saw_empty_private; /* that file existed, empty and 0600, when called */
 
+static void write_text(const char *path, const char *text)
+{
+    FILE *file = fopen(path, "w");
+
+    if (!file)
+        fail(path);
+
+    fputs(text, file);
+    fclose(file);
+}
+
 int migrate_exec(const char *minimoni_exec, const char *db_path, const char *sql, const char *value,
-                 char *out_buf, size_t out_size, char *err_buf, size_t err_size)
+                 char *stdout_text, size_t stdout_size, const char *action)
 {
     (void)minimoni_exec;
     (void)db_path;
+    g_exec_calls++;
+    const char *output = g_exec_stdout;
+    int         result = g_exec_result;
 
-    if (out_size > 0)
-        snprintf(out_buf, out_size, "%s", g_exec_out ? g_exec_out : "");
-    if (err_size > 0)
-        err_buf[0] = '\0';
+    for (const struct answer *answer = g_answers; answer && answer->query; answer++) {
+        if (strcmp(answer->query, sql) == 0) {
+            output = answer->output;
+            result = answer->result;
+        }
+    }
+
+    if (stdout_size > 0)
+        snprintf(stdout_text, stdout_size, "%s", output ? output : "");
 
     snprintf(g_exec_sql, sizeof(g_exec_sql), "%s", sql);
     snprintf(g_exec_value, sizeof(g_exec_value), "%s", value ? value : "");
 
-    struct stat st;
+    struct stat info;
     g_exec_saw_empty_private =
-        value && stat(value, &st) == 0 && st.st_size == 0 && (st.st_mode & 0777) == 0600;
+        value && stat(value, &info) == 0 && info.st_size == 0 && (info.st_mode & 0777) == 0600;
 
-    FILE *f = g_exec_rc == 0 && value ? fopen(value, "w") : NULL;
-    if (f) {
-        fputs(COPY, f);
-        fclose(f);
+    if (result != 0)
+        fprintf(stderr, "cannot %s\n", action);
+    else if (value)
+        write_text(value, COPY);
+
+    if (g_exec_journal) {
+        char journal[COPY_PATH_SIZE + 8];
+        snprintf(journal, sizeof(journal), "%s-journal", value);
+        write_text(journal, "leftover");
     }
 
-    return g_exec_rc;
+    return result;
 }
 
 /* --- Test infrastructure --- */
@@ -85,11 +124,15 @@ static char g_dir[64];
 static void fresh(void)
 {
     snprintf(g_dir, sizeof(g_dir), "/tmp/minimoni-unit-migrate-XXXXXX");
-    if (!mkdtemp(g_dir))
-        g_dir[0] = '\0';
 
-    g_exec_rc = 0;
-    g_exec_out = NULL;
+    if (!mkdtemp(g_dir))
+        fail("mkdtemp");
+
+    g_answers = NULL;
+    g_exec_calls = 0;
+    g_exec_journal = 0;
+    g_exec_result = 0;
+    g_exec_stdout = NULL;
     g_exec_sql[0] = '\0';
     g_exec_value[0] = '\0';
     g_exec_saw_empty_private = 0;
@@ -111,15 +154,6 @@ static void in_dir(char *out, size_t cap, const char *name)
     snprintf(out, cap, "%s/%s", g_dir, name);
 }
 
-static void write_text(const char *path, const char *text)
-{
-    FILE *f = fopen(path, "w");
-    if (f) {
-        fputs(text, f);
-        fclose(f);
-    }
-}
-
 static int has_text(const char *path, const char *text)
 {
     char  buf[64] = "";
@@ -133,6 +167,40 @@ static int has_text(const char *path, const char *text)
     return strcmp(buf, text) == 0;
 }
 
+/* stderr goes to a file in the test's directory until captured(). */
+static void capture(void)
+{
+    char path[96];
+    in_dir(path, sizeof(path), "stderr");
+
+    fflush(stderr);
+    if (!freopen(path, "w", stderr))
+        fail(path);
+}
+
+/* What went to stderr since capture(). */
+static const char *captured(void)
+{
+    static char text[8192];
+    char        path[96];
+    in_dir(path, sizeof(path), "stderr");
+
+    fflush(stderr);
+    if (!freopen("/dev/null", "w", stderr))
+        fail("/dev/null");
+
+    FILE *file = fopen(path, "r");
+
+    if (!file)
+        fail(path);
+
+    size_t len = fread(text, 1, sizeof(text) - 1, file);
+    text[len] = '\0';
+    fclose(file);
+
+    return text;
+}
+
 static int exists(const char *path)
 {
     struct stat st;
@@ -143,6 +211,56 @@ static int private_file(const char *path)
 {
     struct stat st;
     return lstat(path, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600;
+}
+
+/* --- Tests: consolidate.c --- */
+
+/* The compaction fails with `want` on stderr, and the last SQL it ran starts with `last_sql`. */
+static int compaction_fails(const char *last_sql, const char *want)
+{
+    capture();
+    int         result = migrate_consolidate_and_vacuum("minimoni", "metrics.db");
+    const char *said = captured();
+    int         ok = result != 0 && strcmp(said, want) == 0 &&
+                     strncmp(g_exec_sql, last_sql, strlen(last_sql)) == 0;
+    drop();
+
+    return ok;
+}
+
+static int test_compaction_consolidates_in_one_pass(void)
+{
+    fresh();
+
+    int result = migrate_consolidate_and_vacuum("minimoni", "metrics.db");
+    drop();
+
+    /* The consolidation and the VACUUM. */
+    return result == 0 && g_exec_calls == 2 && strcmp(g_exec_sql, "VACUUM") == 0 ? 0 : 1;
+}
+
+static int test_compaction_stops_at_a_failed_consolidation(void)
+{
+    fresh();
+    g_exec_result = 1;
+
+    return compaction_fails("BEGIN IMMEDIATE;", "migrate: consolidating tiers\n"
+                                                "cannot consolidate the tiers\n")
+               ? 0
+               : 1;
+}
+
+static int test_compaction_reports_a_failed_vacuum(void)
+{
+    static const struct answer ANSWERS[] = {{"VACUUM", NULL, 1}, {NULL, NULL, 0}};
+    fresh();
+    g_answers = ANSWERS;
+
+    return compaction_fails("VACUUM", "migrate: consolidating tiers\n"
+                                      "migrate: VACUUM\n"
+                                      "cannot compact the database\n")
+               ? 0
+               : 1;
 }
 
 /* --- Tests: migrations.c ------------------------------------------------ */
@@ -195,40 +313,72 @@ static int test_migrations_find_v1(void)
 static int test_v1_fingerprint_accepts_a_v02_database(void)
 {
     fresh();
-    g_exec_out = V1_SCHEMA_FINGERPRINT;
+    g_exec_stdout = V1_SCHEMA_FINGERPRINT;
 
-    int rc = migrations_find(1)->verify_source("minimoni", "metrics.db");
+    int result = migrations_find(1)->verify_source("minimoni", "metrics.db");
     int read_schema = strncmp(g_exec_sql, SCHEMA_QUERY, sizeof(g_exec_sql) - 1) == 0;
     drop();
 
-    return rc == 0 && read_schema ? 0 : 1;
+    return result == 0 && read_schema ? 0 : 1;
 }
 
 static int test_v1_fingerprint_refuses_an_extra_column(void)
 {
-    char        out[1024];
-    const char *end = "uptime_seconds:REAL:0\n";
     fresh();
-    snprintf(out, sizeof(out), "%.*suptime_seconds:REAL:0,my_extra_col:TEXT:0\n",
+    const char *end = "uptime_seconds:REAL:0\n";
+    char        schema[1024];
+    char        want[4096];
+    snprintf(schema, sizeof(schema), "%.*suptime_seconds:REAL:0,my_extra_col:TEXT:0\n",
              (int)(strstr(V1_SCHEMA_FINGERPRINT, end) - V1_SCHEMA_FINGERPRINT),
              V1_SCHEMA_FINGERPRINT);
-    g_exec_out = out;
+    snprintf(
+        want, sizeof(want),
+        "migrate: v1 schema fingerprint mismatch: this is not the structure of a minimoni v0.2 database, refusing.\n"
+        "Review the divergence; re-run with --force to migrate anyway (a backup is always taken).\n"
+        "--- expected ---\n%s"
+        "--- got ---\n%s",
+        V1_SCHEMA_FINGERPRINT, schema);
+    g_exec_stdout = schema;
 
-    int rc = migrations_find(1)->verify_source("minimoni", "metrics.db");
+    capture();
+    int         result = migrations_find(1)->verify_source("minimoni", "metrics.db");
+    const char *said = captured();
+    int         ok = result == 1 && strcmp(said, want) == 0;
     drop();
 
-    return rc == 1 ? 0 : 1;
+    return ok ? 0 : 1;
 }
 
-static int test_v1_fingerprint_refuses_when_the_schema_cannot_be_read(void)
+static int test_v1_fingerprint_says_a_long_schema_may_be_cut(void)
 {
     fresh();
-    g_exec_rc = 1;
+    char schema[1100];
+    memset(schema, 'x', sizeof(schema) - 1);
+    schema[sizeof(schema) - 1] = '\0';
+    g_exec_stdout = schema;
 
-    int rc = migrations_find(1)->verify_source("minimoni", "metrics.db");
+    capture();
+    int         result = migrations_find(1)->verify_source("minimoni", "metrics.db");
+    const char *said = captured();
+    int         ok =
+        result == 1 && strstr(said, "x\nmigrate: at most 1023 bytes of the schema are shown\n");
     drop();
 
-    return rc == 1 ? 0 : 1;
+    return ok ? 0 : 1;
+}
+
+static int test_v1_fingerprint_refuses_an_unreadable_schema(void)
+{
+    fresh();
+    g_exec_result = 1;
+
+    capture();
+    int         result = migrations_find(1)->verify_source("minimoni", "metrics.db");
+    const char *said = captured();
+    int         ok = result == 1 && strcmp(said, "cannot read the schema of the database\n") == 0;
+    drop();
+
+    return ok ? 0 : 1;
 }
 
 /* No migration starts from version 99 (unknown future version). */
@@ -243,6 +393,107 @@ static int test_migrations_v0_script_bumps_user_version(void)
     if (!m || !m->script)
         return 1;
     return (strstr(m->script, "PRAGMA user_version = 1") != NULL) ? 0 : 1;
+}
+
+/* --- Tests: preflight.c --- */
+
+enum check { INTEGRITY, APPLICATION_ID, TIMESTAMP, USER_VERSION, NUM_CHECKS };
+
+/* What a minimoni database answers. */
+static const struct answer SOUND[NUM_CHECKS + 1] = {
+    [INTEGRITY] = {"PRAGMA integrity_check(1)", "ok\n", 0},
+    [APPLICATION_ID] = {"PRAGMA application_id", "1836019305\n", 0},
+    [TIMESTAMP] = {"SELECT COUNT(*) FROM pragma_table_info('metrics') WHERE name='timestamp'",
+                   "1\n", 0},
+    [USER_VERSION] = {"PRAGMA user_version", "2\n", 0},
+};
+
+static int test_preflight_passes_a_minimoni_database(void)
+{
+    fresh();
+    g_answers = SOUND;
+    int version = -1;
+    capture();
+    int result = migrate_preflight("minimoni", "metrics.db", &version);
+
+    int ok = captured()[0] == '\0' && result == 0 && version == 2;
+    drop();
+
+    return ok ? 0 : 1;
+}
+
+/* Preflight prints only `reason` and returns no version when the database is sound but for `check`,
+ * which gives `output` and `result`. */
+static int preflight_refuses(enum check check, const char *output, int result, const char *reason)
+{
+    struct answer answers[NUM_CHECKS + 1];
+    memcpy(answers, SOUND, sizeof(answers));
+    answers[check].output = output;
+    answers[check].result = result;
+
+    fresh();
+    g_answers = answers;
+    int version = -1;
+    capture();
+    int preflight_result = migrate_preflight("minimoni", "metrics.db", &version);
+
+    int ok = strcmp(captured(), reason) == 0 && preflight_result == 1 && version == -1;
+    drop();
+
+    return ok;
+}
+
+/* An index name can hold a newline. */
+static int test_preflight_refuses_a_damaged_database(void)
+{
+    int ok =
+        preflight_refuses(
+            INTEGRITY, "row 1 missing from index a\nb\n", 0,
+            "migrate: cannot migrate a damaged database; minimoni reports 'row 1 missing from index a\nb'\n") &&
+        preflight_refuses(
+            INTEGRITY,
+            "*** in database main ***\nTree 6 page 60: btreeInitPage() returns error code 11\n", 0,
+            "migrate: cannot migrate a damaged database; minimoni reports 'Tree 6 page 60: btreeInitPage() returns error code 11'\n");
+
+    return ok ? 0 : 1;
+}
+
+static int test_preflight_refuses_another_applications_file(void)
+{
+    int ok =
+        preflight_refuses(
+            APPLICATION_ID, "0\n", 0,
+            "migrate: application_id=0 is not minimoni (expected 1836019305); refusing\n") &&
+        preflight_refuses(
+            APPLICATION_ID, "1836019306\n", 0,
+            "migrate: application_id=1836019306 is not minimoni (expected 1836019305); refusing\n");
+
+    return ok ? 0 : 1;
+}
+
+static int test_preflight_refuses_a_missing_timestamp_column(void)
+{
+    int ok = preflight_refuses(
+        TIMESTAMP, "0\n", 0,
+        "migrate: table 'metrics' or column 'timestamp' missing; this does not look like a minimoni database\n");
+
+    return ok ? 0 : 1;
+}
+
+static int test_preflight_refuses_when_a_query_fails(void)
+{
+    static const char *const REASONS[NUM_CHECKS] = {
+        [INTEGRITY] = "cannot check the database for damage\n",
+        [APPLICATION_ID] = "cannot read the application_id of the database\n",
+        [TIMESTAMP] = "cannot look for the table 'metrics' in the database\n",
+        [USER_VERSION] = "cannot read the version of the database\n",
+    };
+    int ok = 1;
+
+    for (enum check check = 0; check < NUM_CHECKS; check++)
+        ok = ok && preflight_refuses(check, SOUND[check].output, 1, REASONS[check]);
+
+    return ok ? 0 : 1;
 }
 
 /* --- Tests: snapshot.c --- */
@@ -352,15 +603,48 @@ static int test_snapshot_clears_a_stale_temporary(void)
 static int test_snapshot_failed_copy_keeps_the_earlier_backup(void)
 {
     fresh();
-    char dst[128], tmp[160];
+    char dst[128];
+    char temporary[160];
+    char journal[180];
+    char want[256];
     in_dir(dst, sizeof(dst), "db.backup");
-    snprintf(tmp, sizeof(tmp), "%s.tmp", dst);
+    snprintf(temporary, sizeof(temporary), "%s.tmp", dst);
+    snprintf(journal, sizeof(journal), "%s-journal", temporary);
     write_text(dst, "earlier");
-    g_exec_rc = 1;
+    snprintf(want, sizeof(want), "cannot copy the database to '%s'\n", dst);
+    g_exec_journal = 1;
+    g_exec_result = 1;
 
-    int ok =
-        migrate_snapshot("minimoni", "db", dst) != 0 && has_text(dst, "earlier") && !exists(tmp);
+    capture();
+    int result = migrate_snapshot("minimoni", "db", dst);
+    int ok = strcmp(captured(), want) == 0 && result != 0 && has_text(dst, "earlier") &&
+             !exists(temporary) && !exists(journal);
     drop();
+
+    return ok ? 0 : 1;
+}
+
+/* A directory cannot be removed as a file. */
+static int test_snapshot_fails_when_a_journal_stays(void)
+{
+    const char *journals[] = {"db.backup-journal", "db.backup.tmp-journal"};
+    int         ok = 1;
+
+    for (size_t i = 0; i < sizeof(journals) / sizeof(journals[0]); i++) {
+        fresh();
+        char dst[128];
+        char temporary[160];
+        char directory[128];
+        in_dir(dst, sizeof(dst), "db.backup");
+        snprintf(temporary, sizeof(temporary), "%s.tmp", dst);
+        in_dir(directory, sizeof(directory), journals[i]);
+        write_text(dst, "earlier");
+        mkdir(directory, 0700);
+
+        ok = ok && migrate_snapshot("minimoni", "db", dst) != 0 && has_text(dst, "earlier") &&
+             !exists(temporary);
+        drop();
+    }
 
     return ok ? 0 : 1;
 }
@@ -368,49 +652,136 @@ static int test_snapshot_failed_copy_keeps_the_earlier_backup(void)
 static int test_snapshot_onto_a_directory_fails(void)
 {
     fresh();
-    char dst[128], inside[160], tmp[160];
+    char dst[128];
+    char inside[160];
+    char temporary[160];
+    char want[256];
     in_dir(dst, sizeof(dst), "db.backup");
     snprintf(inside, sizeof(inside), "%s/inside", dst);
-    snprintf(tmp, sizeof(tmp), "%s.tmp", dst);
+    snprintf(temporary, sizeof(temporary), "%s.tmp", dst);
     mkdir(dst, 0700);
     mkdir(inside, 0700);
+    snprintf(want, sizeof(want), "migrate: cannot replace '%s'; the system reports '%s'\n", dst,
+             strerror(EISDIR));
 
-    int ok = migrate_snapshot("minimoni", "db", dst) != 0 && exists(inside) && !exists(tmp);
+    capture();
+    int result = migrate_snapshot("minimoni", "db", dst);
+    int ok = strcmp(captured(), want) == 0 && result != 0 && exists(inside) && !exists(temporary);
     drop();
 
     return ok ? 0 : 1;
 }
 
-/* Refused before anything is created or run. */
-static int test_snapshot_path_too_long_fails(void)
+static int test_snapshot_into_a_missing_directory_fails(void)
 {
     fresh();
-    char dst[1200];
-    snprintf(dst, sizeof(dst), "%s/", g_dir);
-    size_t len = strlen(dst);
-    memset(dst + len, 'a', sizeof(dst) - 1 - len);
-    dst[sizeof(dst) - 1] = '\0';
+    char dst[128];
+    char want[256];
+    in_dir(dst, sizeof(dst), "missing/db.backup");
+    snprintf(want, sizeof(want), "migrate: cannot create '%s.tmp'; the system reports '%s'\n", dst,
+             strerror(ENOENT));
 
-    int ok = migrate_snapshot("minimoni", "db", dst) != 0 && g_exec_sql[0] == '\0';
+    capture();
+    int result = migrate_snapshot("minimoni", "db", dst);
+    int ok = strcmp(captured(), want) == 0 && result != 0 && g_exec_sql[0] == '\0';
     drop();
+
+    return ok ? 0 : 1;
+}
+
+static int test_snapshot_takes_the_longest_path(void)
+{
+    static const char NAME[] = "db.backup-pre-migrate-v2147483647";
+    char              dst[COPY_PATH_SIZE];
+    char              journal[COPY_PATH_SIZE + 16];
+    size_t            name_at = MAX_PATH_LEN - strlen("db");
+
+    fresh();
+    snprintf(dst, sizeof(dst), "%s%0*d%s", g_dir, (int)(name_at - strlen(g_dir)), 0, NAME);
+    memset(dst + strlen(g_dir), '/', name_at - strlen(g_dir));
+    snprintf(journal, sizeof(journal), "%s.tmp-journal", dst);
+    write_text(journal, "leftover");
+
+    int ok =
+        migrate_snapshot("minimoni", "db", dst) == 0 && has_text(dst, COPY) && !exists(journal);
+    drop();
+
+    return ok ? 0 : 1;
+}
+
+static int test_remove_copy_leaves_no_file_behind(void)
+{
+    fresh();
+    const char *names[] = {"copy", "copy-journal", "copy-wal", "copy-shm"};
+    char        copy[128];
+    char        path[128];
+    in_dir(copy, sizeof(copy), "copy");
+
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        in_dir(path, sizeof(path), names[i]);
+        write_text(path, "leftover");
+    }
+
+    int ok = migrate_remove_copy(copy) == 0;
+
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        in_dir(path, sizeof(path), names[i]);
+        ok = ok && !exists(path);
+    }
+
+    drop();
+
+    return ok ? 0 : 1;
+}
+
+static int test_remove_copy_reports_what_it_cannot_remove(void)
+{
+    const char *names[] = {"copy", "copy-journal"};
+    int         ok = 1;
+
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        fresh();
+        char copy[128];
+        char directory[128];
+        char reason[256];
+        in_dir(copy, sizeof(copy), "copy");
+        in_dir(directory, sizeof(directory), names[i]);
+        mkdir(directory, 0700);
+        snprintf(reason, sizeof(reason), "migrate: cannot remove '%s'; the system reports '%s'\n",
+                 directory, strerror(EISDIR));
+
+        capture();
+        int result = migrate_remove_copy(copy);
+        ok = ok && strcmp(captured(), reason) == 0 && result == -1 && exists(directory);
+        drop();
+    }
 
     return ok ? 0 : 1;
 }
 
 /* --- Runner ------------------------------------------------------------- */
 
-#include "runner.h"
-
-static const test_t ALL_TESTS[] = {
+static const struct test ALL_TESTS[] = {
+    /* consolidate.c */
+    T(compaction_consolidates_in_one_pass),
+    T(compaction_stops_at_a_failed_consolidation),
+    T(compaction_reports_a_failed_vacuum),
     /* migrations.c */
     T(migrations_latest_version),
     T(migrations_find_v0),
     T(migrations_find_v1),
     T(v1_fingerprint_accepts_a_v02_database),
     T(v1_fingerprint_refuses_an_extra_column),
-    T(v1_fingerprint_refuses_when_the_schema_cannot_be_read),
+    T(v1_fingerprint_says_a_long_schema_may_be_cut),
+    T(v1_fingerprint_refuses_an_unreadable_schema),
     T(migrations_find_unknown),
     T(migrations_v0_script_bumps_user_version),
+    /* preflight.c */
+    T(preflight_passes_a_minimoni_database),
+    T(preflight_refuses_a_damaged_database),
+    T(preflight_refuses_another_applications_file),
+    T(preflight_refuses_a_missing_timestamp_column),
+    T(preflight_refuses_when_a_query_fails),
     /* snapshot.c */
     T(snapshot_copies_through_a_temporary_file),
     T(snapshot_replaces_an_earlier_backup),
@@ -419,8 +790,12 @@ static const test_t ALL_TESTS[] = {
     T(snapshot_removes_an_earlier_backups_leftovers),
     T(snapshot_clears_a_stale_temporary),
     T(snapshot_failed_copy_keeps_the_earlier_backup),
+    T(snapshot_fails_when_a_journal_stays),
     T(snapshot_onto_a_directory_fails),
-    T(snapshot_path_too_long_fails),
+    T(snapshot_into_a_missing_directory_fails),
+    T(snapshot_takes_the_longest_path),
+    T(remove_copy_leaves_no_file_behind),
+    T(remove_copy_reports_what_it_cannot_remove),
 };
 
 int main(void)

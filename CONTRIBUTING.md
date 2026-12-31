@@ -30,7 +30,7 @@ For security-sensitive issues, see [SECURITY.md](SECURITY.md).
 - New functionality with testable logic should come with a test: add it under `tests/` so it runs as
   part of `make test`.
 - Follow the existing K&R/Linux style (4-space indent, 100-col limit). A `.clang-format` is
-  provided.
+  provided. In C, keep each printed line in one string, even past the limit, so `grep` finds it.
 - Sign your commits if possible (`git commit -S`).
 
 ## Building and testing
@@ -48,6 +48,7 @@ binary, with real ports and real peers.
 
 These files under `tests/` are not a test tier, so they take no prefix:
 
+- `capture.h`: how a suite reads what the code logs.
 - `config-helpers.h`: the fixtures the config suites share.
 - `contract-units.c`: the reference values the JS mirror of `src/units.c` is checked against.
 - `embed.h`: a stand-in for the generated dashboard bundle.

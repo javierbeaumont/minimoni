@@ -84,26 +84,25 @@ static const char V1_SCHEMA_FINGERPRINT[] =
 static int verify_schema(const char *minimoni_exec, const char *db_path, int version,
                          const char *expected)
 {
-    char out[4096];
-    char err[1024];
-    int  rc = migrate_exec(minimoni_exec, db_path, SCHEMA_QUERY, NULL, out, sizeof(out), err,
-                           sizeof(err));
+    char stdout_text[1024];
 
-    if (rc != 0) {
-        fprintf(stderr, "migrate: failed to read schema for fingerprint check: %s",
-                err[0] ? err : "(no error message)\n");
+    if (migrate_exec(minimoni_exec, db_path, SCHEMA_QUERY, NULL, stdout_text, sizeof(stdout_text),
+                     "read the schema of the database") != 0)
         return 1;
-    }
 
-    if (strcmp(out, expected) != 0) {
-        fprintf(stderr,
-                "migrate: v%d schema fingerprint mismatch: this database is not "
-                "structurally a canonical minimoni v0.%d schema, refusing.\n"
-                "Review the divergence; re-run with --force to migrate anyway "
-                "(a backup is always taken).\n"
-                "--- expected ---\n%s"
-                "--- got ---\n%s",
-                version, version + 1, expected, out);
+    if (strcmp(stdout_text, expected) != 0) {
+        fprintf(
+            stderr,
+            "migrate: v%d schema fingerprint mismatch: this is not the structure of a minimoni v0.%d database, refusing.\n"
+            "Review the divergence; re-run with --force to migrate anyway (a backup is always taken).\n"
+            "--- expected ---\n%s"
+            "--- got ---\n%s",
+            version, version + 1, expected, stdout_text);
+
+        if (strlen(stdout_text) == sizeof(stdout_text) - 1)
+            fprintf(stderr, "\nmigrate: at most %zu bytes of the schema are shown\n",
+                    sizeof(stdout_text) - 1);
+
         return 1;
     }
 

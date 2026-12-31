@@ -38,77 +38,70 @@ static void chomp(char *s)
         s[n - 1] = '\0';
 }
 
-/* Run a single read-only query via `minimoni db exec` and copy the result
- * into `out`. Returns the exit code from migrate_exec (0 on SQL success).
- * On non-zero, the corresponding stderr is forwarded to our stderr so the
- * user sees the SQLite error verbatim. */
-static int read_scalar(const char *minimoni_exec, const char *db_path, const char *sql, char *out,
-                       size_t out_size)
+/* 0 when `minimoni db exec` ran the query, with its output in `stdout_text`; 1, with the reason
+ * reported, otherwise. */
+static int read_scalar(const char *minimoni_exec, const char *db_path, const char *sql,
+                       char *stdout_text, size_t stdout_size, const char *action)
 {
-    char err[512];
-    int  rc = migrate_exec(minimoni_exec, db_path, sql, NULL, out, out_size, err, sizeof(err));
-    if (rc == 0) {
-        chomp(out);
-        return 0;
-    }
-    if (rc < 0) {
-        fprintf(stderr, "migrate: failed to invoke '%s': ", minimoni_exec);
-        if (rc == -1)
-            fprintf(stderr, "fork failed\n");
-        else if (rc == -2)
-            fprintf(stderr, "exec failed (binary not found or not executable)\n");
-        else
-            fprintf(stderr, "child terminated abnormally\n");
-        return rc;
-    }
-    /* rc > 0: minimoni db exec exit code 1 (SQL error) or 2 (open error) */
-    if (err[0])
-        fputs(err, stderr);
-    return rc;
+    if (migrate_exec(minimoni_exec, db_path, sql, NULL, stdout_text, stdout_size, action) != 0)
+        return 1;
+
+    chomp(stdout_text);
+
+    return 0;
 }
 
 int migrate_preflight(const char *minimoni_exec, const char *db_path, int *out_version)
 {
-    char buf[1024];
+    char stdout_text[256];
 
-    /* integrity_check */
-    if (read_scalar(minimoni_exec, db_path, "PRAGMA integrity_check", buf, sizeof(buf)) != 0)
+    /* One problem is enough to refuse; the default lists up to 100, too many for stdout_text. */
+    if (read_scalar(minimoni_exec, db_path, "PRAGMA integrity_check(1)", stdout_text,
+                    sizeof(stdout_text), "check the database for damage") != 0)
         return 1;
-    if (strcmp(buf, "ok") != 0) {
-        fprintf(stderr,
-                "migrate: PRAGMA integrity_check failed (got '%s'); refusing to "
-                "migrate a damaged database\n",
-                buf);
+
+    if (strcmp(stdout_text, "ok") != 0) {
+        /* The problem can come after a line "*** in database main ***". */
+        const char *newline = stdout_text[0] == '*' ? strchr(stdout_text, '\n') : NULL;
+        const char *problem = newline ? newline + 1 : stdout_text;
+
+        fprintf(stderr, "migrate: cannot migrate a damaged database; minimoni reports '%s'\n",
+                problem);
+
         return 1;
     }
 
-    /* application_id must be the moni magic. minimoni stamps it on every
-     * database since v0.1, so any other value (including 0) means this file
-     * belongs to a different application. */
-    if (read_scalar(minimoni_exec, db_path, "PRAGMA application_id", buf, sizeof(buf)) != 0)
+    /* 0 is refused too: minimoni has stamped its id on every database since v0.1. */
+    if (read_scalar(minimoni_exec, db_path, "PRAGMA application_id", stdout_text,
+                    sizeof(stdout_text), "read the application_id of the database") != 0)
         return 1;
-    long app_id = strtol(buf, NULL, 10);
-    if (app_id != MONI_APPLICATION_ID) {
+
+    long application_id = strtol(stdout_text, NULL, 10);
+
+    if (application_id != MONI_APPLICATION_ID) {
         fprintf(stderr, "migrate: application_id=%ld is not minimoni (expected %ld); refusing\n",
-                app_id, MONI_APPLICATION_ID);
+                application_id, MONI_APPLICATION_ID);
         return 1;
     }
 
-    /* metrics table exists with a `timestamp` column */
     if (read_scalar(minimoni_exec, db_path,
-                    "SELECT COUNT(*) FROM pragma_table_info('metrics') "
-                    "WHERE name='timestamp'",
-                    buf, sizeof(buf)) != 0)
+                    "SELECT COUNT(*) FROM pragma_table_info('metrics') WHERE name='timestamp'",
+                    stdout_text, sizeof(stdout_text),
+                    "look for the table 'metrics' in the database") != 0)
         return 1;
-    if (strtol(buf, NULL, 10) != 1) {
-        fprintf(stderr, "migrate: table 'metrics' or column 'timestamp' missing; this "
-                        "does not look like a minimoni database\n");
+
+    if (strtol(stdout_text, NULL, 10) != 1) {
+        fprintf(
+            stderr,
+            "migrate: table 'metrics' or column 'timestamp' missing; this does not look like a minimoni database\n");
         return 1;
     }
 
-    /* user_version: return to caller, no validation here */
-    if (read_scalar(minimoni_exec, db_path, "PRAGMA user_version", buf, sizeof(buf)) != 0)
+    if (read_scalar(minimoni_exec, db_path, "PRAGMA user_version", stdout_text, sizeof(stdout_text),
+                    "read the version of the database") != 0)
         return 1;
-    *out_version = (int)strtol(buf, NULL, 10);
+
+    *out_version = (int)strtol(stdout_text, NULL, 10);
+
     return 0;
 }

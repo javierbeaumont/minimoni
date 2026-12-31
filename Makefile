@@ -142,14 +142,18 @@ tidy:
 # + tools/devserver; the DOM files are covered by the browser paths and the e2e-cli.sh bundle check
 # instead).
 test-unit: ci-image \
-      tests/unit-config.c tests/unit-config_alerts.c tests/config-helpers.h tests/unit-db.c \
-      tests/unit-db_cmd.c tests/unit-downsample.c tests/unit-http.c tests/unit-json.c \
-      tests/unit-metrics.c tests/unit-migrate.c tests/unit-units.c tests/unit-alerts.c \
-      tests/contract-units.c tests/embed.h tests/runner.h tests/devserver.test.js \
-      tests/devserver-http.test.js tests/dashboard.test.js tests/mirror-consolidate.sh
+      tests/capture.h tests/unit-alerts.c tests/unit-config.c tests/unit-config_alerts.c \
+      tests/config-helpers.h \
+      tests/unit-db.c tests/unit-db_cmd.c tests/unit-downsample.c tests/unit-http.c \
+      tests/unit-json.c tests/unit-metrics.c tests/unit-migrate.c tests/unit-migrate_exec.c \
+      tests/unit-migrate_main.c tests/unit-units.c tests/contract-units.c tests/embed.h \
+      tests/runner.h tests/dashboard.test.js tests/devserver-http.test.js tests/devserver.test.js \
+      tests/mirror-consolidate.sh
 	docker run --rm -v "$(PWD)":/work -w /work $(CI_IMAGE) \
 	  sh -c "mkdir -p build && \
 	    sh tests/mirror-consolidate.sh && \
+	    gcc -Wall -Wextra -std=c23 -Isrc -Ivendor -Itests -Ivendor/bearssl/inc \
+	      tests/unit-alerts.c -o build/unit-alerts-test && \
 	    gcc -Wall -Wextra -std=c23 -Isrc -Ivendor -Itests \
 	      tests/unit-config.c vendor/tomlc17.c -o build/unit-config-test && \
 	    gcc -Wall -Wextra -std=c23 -Isrc -Ivendor -Itests \
@@ -171,16 +175,19 @@ test-unit: ci-image \
 	      tests/unit-metrics.c -o build/unit-metrics-test && \
 	    gcc -Wall -Wextra -std=c23 -Isrc -Itests \
 	      tests/unit-migrate.c -o build/unit-migrate-test && \
+	    gcc -Wall -Wextra -std=c23 -Isrc/migrate -Itests \
+	      tests/unit-migrate_exec.c -o build/unit-migrate_exec-test && \
+	    gcc -Wall -Wextra -std=c23 -Isrc/migrate -Itests \
+	      tests/unit-migrate_main.c -o build/unit-migrate_main-test && \
 	    gcc -Wall -Wextra -std=c23 -Isrc -Itests \
 	      tests/unit-units.c -o build/unit-units-test && \
-	    gcc -Wall -Wextra -std=c23 -Isrc -Ivendor -Itests -Ivendor/bearssl/inc \
-	      tests/unit-alerts.c -o build/unit-alerts-test && \
 	    gcc -Wall -Wextra -std=c23 -Isrc -Itests \
 	      tests/contract-units.c -o build/contract-units && \
-	    ./build/unit-config-test && ./build/unit-config_alerts-test && ./build/unit-db-test && \
-	    ./build/unit-db_cmd-test && ./build/unit-downsample-test && ./build/unit-http-test && \
-	    ./build/unit-json-test && ./build/unit-metrics-test && \
-	    ./build/unit-migrate-test && ./build/unit-units-test && ./build/unit-alerts-test && \
+	    ./build/unit-alerts-test && ./build/unit-config-test && ./build/unit-config_alerts-test && \
+	    ./build/unit-db-test && ./build/unit-db_cmd-test && ./build/unit-downsample-test && \
+	    ./build/unit-http-test && ./build/unit-json-test && ./build/unit-metrics-test && \
+	    ./build/unit-migrate-test && ./build/unit-migrate_exec-test && \
+	    ./build/unit-migrate_main-test && ./build/unit-units-test && \
 	    node --test --experimental-test-coverage --test-coverage-lines=97 \
       --test-coverage-branches=90 --test-coverage-functions=92 \
       --test-coverage-exclude='dashboard/app.js' \
